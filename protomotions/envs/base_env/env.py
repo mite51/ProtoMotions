@@ -2018,6 +2018,8 @@ class BaseEnv:
 
         ref_state = self.motion_lib.get_motion_state(motion_ids, motion_times)
         new_states = ResetState.from_robot_state(ref_state).clone()
+        if getattr(self, "captured_reset_bank", None) is not None:
+            new_states = self.captured_reset_bank.apply_states(new_states, motion_ids)
 
         new_object_states = self.scene_lib.get_scene_pose(
             env_ids, motion_times, respawn_offset=self.config.ref_object_respawn_offset
@@ -2352,6 +2354,9 @@ class BaseEnv:
             )
             self._current_noisy_obs.update_subset(env_ids, noisy_subset)
 
+        if getattr(self, "captured_reset_bank", None) is not None and len(ref_env_ids):
+            self.captured_reset_bank.restore_context(self, ref_env_ids, motion_ids)
+
         # Recompute observations after reset to reflect new control component state
         # Invalidate the cached all-env context, but use a temporary subset
         # context so partial resets only read and process reset environments.
@@ -2396,6 +2401,9 @@ class BaseEnv:
             if not disable_motion_resample:
                 self.motion_manager.sample_motions(ref_env_ids)
             motion_ids = self.motion_manager.motion_ids[ref_env_ids]
+            if getattr(self, "captured_reset_bank", None) is not None:
+                captured = self.captured_reset_bank.mask(motion_ids)
+                self.motion_manager.motion_times[ref_env_ids[captured]] = 0.0
             motion_times = self.motion_manager.motion_times[ref_env_ids]
         else:
             motion_ids = None
@@ -2554,6 +2562,23 @@ class BaseEnv:
             motion_lib.smooth_contacts(self.config.ref_contact_smooth_window)
 
         self.motion_lib = motion_lib
+        self.captured_reset_bank = None
+        if getattr(self.config, "captured_reset_manifest", None):
+            if self.num_characters != 1 or self.scene_lib.num_scenes() or not self.terrain.is_flat():
+                raise ValueError("Captured resets require one character on flat terrain without scene objects")
+            if self.config.recovery_reset.recovery_prob > 0 or self.robot_config.reset_noise is not None:
+                raise ValueError("Disable recovery resets and robot reset_noise for captured-state replay")
+            if self.config.ref_respawn_offset != 0:
+                raise ValueError("Set ref_respawn_offset=0 to preserve captured height")
+            if self.config.motion_manager.realign_motion_with_humanoid_on_each_step:
+                raise ValueError("Disable reference realignment: captured targets already include runtime placement")
+            from protomotions.utils.mimic_capture import CapturedResetBank
+            self.captured_reset_bank = CapturedResetBank(
+                self.config.captured_reset_manifest, motion_lib, self.dt, self.device
+            )
+            for data, _ in self.captured_reset_bank.entries.values():
+                if len(data["initial_history"]) < self.config.num_state_history_steps + 1:
+                    raise ValueError("Captured example lacks the pre-roll required by this policy")
         if motion_lib.num_motions() > 0:
             self.create_motion_manager()
         else:

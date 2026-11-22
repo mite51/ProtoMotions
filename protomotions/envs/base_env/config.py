@@ -68,6 +68,11 @@ class EnvConfig:
         metadata={"help": "Motion manager for reference motion handling."}
     )
 
+    captured_reset_manifest: Optional[str] = field(
+        default=None,
+        metadata={"help": "Opt-in manifest pairing captured motions with physical initial states."},
+    )
+
     ref_respawn_offset: float = field(
         default=0.05,
         metadata={"help": "Height offset for respawning relative to reference.", "min": 0.0}
