@@ -717,8 +717,18 @@ class BaseEnv:
             first_idx = first_idx.scatter_reduce(
                 0, inverse, order, reduce="amin", include_self=True
             )
-            shared_offset = respawn_offset[first_idx[inverse]]
-            respawn_offset[:, :2] = shared_offset[:, :2]
+            if (
+                getattr(self.config, "character_fixed_reference_offsets", False)
+                and ref_state is not None
+            ):
+                scene_anchor_xy = (
+                    ref_state.root_pos[first_idx[inverse], :2]
+                    + respawn_offset[first_idx[inverse], :2]
+                )
+                respawn_offset[:, :2] = scene_anchor_xy
+            else:
+                shared_offset = respawn_offset[first_idx[inverse]]
+                respawn_offset[:, :2] = shared_offset[:, :2]
 
         self.respawn_root_offset[env_ids] = respawn_offset
 
@@ -726,7 +736,11 @@ class BaseEnv:
         self, env_ids: Tensor, ref_state: RobotState
     ) -> None:
         """Translate sampled roots so their near-future paths approach one point."""
-        if self.num_characters <= 1 or env_ids.numel() == 0:
+        if (
+            self.num_characters <= 1
+            or env_ids.numel() == 0
+            or getattr(self.config, "character_fixed_reference_offsets", False)
+        ):
             return
 
         N = self.num_characters
@@ -1691,13 +1705,20 @@ class BaseEnv:
             return
         if self.config.randomize_body_stamina:
             lo, hi = self.config.body_stamina_range
-            self._body_stamina[env_ids] = (
+            sampled = (
                 torch.rand(
                     env_ids.numel(), self._num_stamina_bodies, device=self.device
                 )
                 * (hi - lo)
                 + lo
             )
+            prob = float(getattr(self.config, "body_stamina_probability", 1.0))
+            if prob < 1.0:
+                mask = (
+                    torch.rand(env_ids.numel(), 1, device=self.device) < prob
+                )
+                sampled = torch.where(mask, sampled, torch.ones_like(sampled))
+            self._body_stamina[env_ids] = sampled
         else:
             self._body_stamina[env_ids] = 1.0
         if self.config.randomize_body_stamina or getattr(self, "_stamina_gains_modified", False):

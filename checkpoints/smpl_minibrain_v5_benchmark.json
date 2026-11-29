@@ -1,0 +1,193 @@
+{
+  "trainer_config": {
+    "mode": "hybrid",
+    "horizon": 4,
+    "num_envs": 512,
+    "num_iterations": 120,
+    "dt": 0.03333333333333333,
+    "substeps": 4,
+    "device": "cuda:0",
+    "seed": 42,
+    "pose_noise_std": 0.06,
+    "vel_noise_std": 0.2,
+    "root_tilt_max_rad": 0.35,
+    "stamina_min": 0.2,
+    "stamina_max": 1.0,
+    "lockout_prob": 0.2,
+    "randomize_body_masses": true,
+    "mass_scale_min": 0.7,
+    "mass_scale_max": 1.5,
+    "leaf_payload_prob": 0.5,
+    "leaf_payload_max_kg": 12.0,
+    "unmodeled_mass_noise_std": 0.2,
+    "include_inward_loads": true,
+    "lr_policy": 0.003,
+    "lr_dynamics": 0.005,
+    "dynamics_updates_per_iter": 3,
+    "policy_updates_per_iter": 2,
+    "vel_weight": 0.08,
+    "reg_weight": 0.005,
+    "warmstart_guidance_weight": 0.15,
+    "warmstart_iters": 20,
+    "surrogate_explore_std": 0.05,
+    "ppo_epochs": 4,
+    "ppo_clip_eps": 0.2,
+    "gamma": 0.95,
+    "gae_tau": 0.95,
+    "pos_sharpness": 12.0,
+    "vel_sharpness": 0.5,
+    "ppo_action_reg": 0.01,
+    "ppo_init_std": 0.12,
+    "ppo_value_coef": 0.5,
+    "ppo_entropy_coef": 0.001,
+    "hybrid_surrogate_weight": 1.0,
+    "hybrid_ppo_weight": 0.5,
+    "edge_cases_file": null,
+    "edge_case_prob": 0.3,
+    "motion_file": "/home/jwylie/Dev/ProtomotionsAnimData/melee_combat_bundle.pt",
+    "synthetic_physics": true,
+    "checkpoint_path": "checkpoints/smpl_minibrain_v5.pt",
+    "benchmark_json_path": "checkpoints/smpl_minibrain_v5_benchmark.json",
+    "eval_num_envs": 64,
+    "feature_dim": 46
+  },
+  "benchmark_results": {
+    "nominal": {
+      "Baseline PD (u = q_des)": {
+        "step1_pos_mse": 0.0026366664096713066,
+        "step1_vel_mse": 0.9255294799804688,
+        "horizon_pos_mse": 0.002816281747072935,
+        "horizon_vel_mse": 0.9861296862363815
+      },
+      "Analytical PD Lead (compute_analytical_pd_lead_action)": {
+        "step1_pos_mse": 0.002539406530559063,
+        "step1_vel_mse": 0.28328949213027954,
+        "horizon_pos_mse": 0.0017691874236334115,
+        "horizon_vel_mse": 0.1970334593206644
+      },
+      "SharedJointMiniBrain": {
+        "step1_pos_mse": 0.0025274481158703566,
+        "step1_vel_mse": 0.292104572057724,
+        "horizon_pos_mse": 0.0017485061543993652,
+        "horizon_vel_mse": 0.21487367898225784
+      }
+    },
+    "high_gravity_tilt": {
+      "Baseline PD (u = q_des)": {
+        "step1_pos_mse": 0.0027201909106224775,
+        "step1_vel_mse": 1.1096993684768677,
+        "horizon_pos_mse": 0.002833155682310462,
+        "horizon_vel_mse": 0.9797306656837463
+      },
+      "Analytical PD Lead (compute_analytical_pd_lead_action)": {
+        "step1_pos_mse": 0.002683863276615739,
+        "step1_vel_mse": 0.30639660358428955,
+        "horizon_pos_mse": 0.0017401372024323791,
+        "horizon_vel_mse": 0.20028422959148884
+      },
+      "SharedJointMiniBrain": {
+        "step1_pos_mse": 0.002676563337445259,
+        "step1_vel_mse": 0.31385931372642517,
+        "horizon_pos_mse": 0.001727834140183404,
+        "horizon_vel_mse": 0.21469182148575783
+      }
+    },
+    "low_stamina": {
+      "Baseline PD (u = q_des)": {
+        "step1_pos_mse": 0.002970045432448387,
+        "step1_vel_mse": 0.8873821496963501,
+        "horizon_pos_mse": 0.003514726588036865,
+        "horizon_vel_mse": 1.2076724469661713
+      },
+      "Analytical PD Lead (compute_analytical_pd_lead_action)": {
+        "step1_pos_mse": 0.0029531640466302633,
+        "step1_vel_mse": 0.31447863578796387,
+        "horizon_pos_mse": 0.0019377253775019199,
+        "horizon_vel_mse": 0.3533119782805443
+      },
+      "SharedJointMiniBrain": {
+        "step1_pos_mse": 0.002948103006929159,
+        "step1_vel_mse": 0.31941863894462585,
+        "horizon_pos_mse": 0.0018930602236650884,
+        "horizon_vel_mse": 0.36969782412052155
+      }
+    },
+    "locked_1_or_2_dofs": {
+      "Baseline PD (u = q_des)": {
+        "step1_pos_mse": 0.002741055330261588,
+        "step1_vel_mse": 0.9598642587661743,
+        "horizon_pos_mse": 0.002928944886662066,
+        "horizon_vel_mse": 1.1427554190158844
+      },
+      "Analytical PD Lead (compute_analytical_pd_lead_action)": {
+        "step1_pos_mse": 0.0026367129758000374,
+        "step1_vel_mse": 0.2920624613761902,
+        "horizon_pos_mse": 0.0018390445911791176,
+        "horizon_vel_mse": 0.22628872469067574
+      },
+      "SharedJointMiniBrain": {
+        "step1_pos_mse": 0.002612434094771743,
+        "step1_vel_mse": 0.30560946464538574,
+        "horizon_pos_mse": 0.0017760074115358293,
+        "horizon_vel_mse": 0.26062315329909325
+      }
+    }
+  },
+  "training_history_tail": [
+    {
+      "iteration": 115.0,
+      "dynamics_loss": 0.001354713342152536,
+      "tracking_loss": 0.0005905608413740993,
+      "pred_pos_mse": 0.0027846277225762606,
+      "pred_vel_mse": 0.508689284324646,
+      "ppo_policy_loss": 0.00048415103810839355,
+      "ppo_value_loss": 0.5856302380561829,
+      "ppo_entropy": -3.1368353366851807,
+      "mean_joint_reward": 1.0983542203903198
+    },
+    {
+      "iteration": 116.0,
+      "dynamics_loss": 0.0013999356888234615,
+      "tracking_loss": 0.0006040812004357576,
+      "pred_pos_mse": 0.0028102691285312176,
+      "pred_vel_mse": 0.5200180411338806,
+      "ppo_policy_loss": 0.00023642239102628082,
+      "ppo_value_loss": 0.6062014102935791,
+      "ppo_entropy": -3.1278929710388184,
+      "mean_joint_reward": 1.0964198112487793
+    },
+    {
+      "iteration": 117.0,
+      "dynamics_loss": 0.0011359797790646553,
+      "tracking_loss": 0.0005457070074044168,
+      "pred_pos_mse": 0.0026864148676395416,
+      "pred_vel_mse": 0.47356241941452026,
+      "ppo_policy_loss": 0.00032502884278073907,
+      "ppo_value_loss": 0.5691000819206238,
+      "ppo_entropy": -3.1075048446655273,
+      "mean_joint_reward": 1.1013678312301636
+    },
+    {
+      "iteration": 118.0,
+      "dynamics_loss": 0.0013667544117197394,
+      "tracking_loss": 0.0006083289626985788,
+      "pred_pos_mse": 0.002857821760699153,
+      "pred_vel_mse": 0.5299192070960999,
+      "ppo_policy_loss": 0.00029415442259050906,
+      "ppo_value_loss": 0.6019607782363892,
+      "ppo_entropy": -3.0959832668304443,
+      "mean_joint_reward": 1.095673680305481
+    },
+    {
+      "iteration": 119.0,
+      "dynamics_loss": 0.001231265370734036,
+      "tracking_loss": 0.0005617098649963737,
+      "pred_pos_mse": 0.002723781857639551,
+      "pred_vel_mse": 0.4856041669845581,
+      "ppo_policy_loss": 0.00048128937487490475,
+      "ppo_value_loss": 0.6198791265487671,
+      "ppo_entropy": -3.079519510269165,
+      "mean_joint_reward": 1.0989567041397095
+    }
+  ]
+}

@@ -397,6 +397,11 @@ def main():
                             f"Merging observation component '{obs_k}' from compare-checkpoint into env_config"
                         )
                         env_config.observation_components[obs_k] = obs_v
+                    else:
+                        # Also register under a '__compare_b_' alias so if Policy A and Policy B
+                        # have different static_params (e.g. v5 include_inward_loads=True vs v4 False),
+                        # Policy B receives its exact expected observation tensor.
+                        env_config.observation_components[f"__compare_b_{obs_k}"] = obs_v
 
     if args.num_envs is not None:
         if args.compare_checkpoint is not None and args.num_envs < 2:
@@ -655,12 +660,20 @@ def run_side_by_side_comparison(
     ModelClassB = get_class(agent_cfg_b.model._target_)
     model_b = ModelClassB(config=agent_cfg_b.model).to(env.device)
 
+    def _build_obs_td_for_b(obs_dict: dict) -> TensorDict:
+        b_dict = dict(obs_dict)
+        for k in list(obs_dict.keys()):
+            alias_k = f"__compare_b_{k}"
+            if alias_k in obs_dict:
+                b_dict[k] = obs_dict[alias_k]
+        return agent_a.obs_dict_to_tensordict(b_dict)
+
     # Materialize lazy modules in model_b using a dummy observation from env
     obs_init, _ = env.reset()
     obs_init = agent_a.add_agent_info_to_obs(obs_init)
-    obs_td_init = agent_a.obs_dict_to_tensordict(obs_init)
+    obs_td_init_b = _build_obs_td_for_b(obs_init)
     with torch.no_grad():
-        model_b(obs_td_init.clone())
+        model_b(obs_td_init_b)
 
     ckpt_b_data = torch.load(checkpoint_b, map_location=env.device, weights_only=False)
     model_b.load_state_dict(ckpt_b_data["model"], strict=True)
@@ -808,7 +821,8 @@ def run_side_by_side_comparison(
                 td_a = agent_a.model._actor(obs_td.clone())
                 act_a = td_a["mean_action"]
 
-                td_b = model_b._actor(obs_td.clone())
+                obs_td_b = _build_obs_td_for_b(obs)
+                td_b = model_b._actor(obs_td_b)
                 act_b = td_b["mean_action"]
 
             combined_action = act_a.clone()

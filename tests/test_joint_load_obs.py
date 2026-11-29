@@ -17,12 +17,15 @@ from protomotions.envs.obs.joint_load_obs import (
     MINIBRAIN_DYNAMIC_FEATURE_DIM,
     MINIBRAIN_FEATURE_DIM,
     MINIBRAIN_STATIC_PARAM_DIM,
+    MINIBRAIN_V4_FEATURE_DIM,
     SubtreeTopology,
     build_subtree_topology,
     compute_analytical_pd_lead_action,
     compute_analytical_subtree_load,
     compute_joint_load_obs,
+    compute_kinematic_support_weights,
     compute_minibrain_joint_features,
+    compute_support_blended_subtree_load,
 )
 
 
@@ -94,6 +97,21 @@ def test_smpl_subtree_topology():
     assert math.isclose(
         topo.subtree_masses[l_hip_j].item(), expected_l_hip_mass, rel_tol=1e-5
     )
+    assert math.isclose(
+        topo.subtree_masses_out[l_hip_j].item(), expected_l_hip_mass, rel_tol=1e-5
+    )
+
+    total_mass = topo.body_masses.sum().item()
+    assert torch.allclose(
+        topo.subtree_mask_out + topo.subtree_mask_in,
+        torch.ones_like(topo.subtree_mask),
+    )
+    for j in range(topo.num_joints):
+        assert math.isclose(
+            topo.subtree_masses_out[j].item() + topo.subtree_masses_in[j].item(),
+            total_mass,
+            rel_tol=1e-5,
+        )
 
     # Verify .to() preserves shapes and values
     topo_f64 = topo.to(device="cpu", dtype=torch.float64)
@@ -281,6 +299,39 @@ def test_minibrain_joint_features_and_locked_dofs():
     )
     assert load_obs.shape == (num_envs, 23 * JOINT_LOAD_FEATURE_DIM)
     assert torch.isfinite(load_obs).all()
+
+    # Verify v5 support-blended load obs and 46-D minibrain features (zero dimension bloat)
+    load_obs_v5 = compute_joint_load_obs(
+        body_pos=body_pos,
+        body_rot=body_rot,
+        body_vel=body_vel,
+        body_ang_vel=body_ang_vel,
+        subtree_mask=topo.subtree_mask,
+        body_masses=topo.body_masses,
+        joint_body_indices=topo.joint_body_indices,
+        parent_body_indices=topo.parent_body_indices,
+        include_inward_loads=True,
+        subtree_mask_in=topo.subtree_mask_in,
+    )
+    assert load_obs_v5.shape == (num_envs, 23 * JOINT_LOAD_FEATURE_DIM)
+    assert torch.isfinite(load_obs_v5).all()
+
+    feats_v5 = compute_minibrain_joint_features(
+        dof_pos=dof_pos,
+        dof_vel=dof_vel,
+        q_des=q_des,
+        dq_des=dq_des,
+        body_pos=body_pos,
+        body_rot=body_rot,
+        body_vel=body_vel,
+        body_ang_vel=body_ang_vel,
+        topology=topo,
+        s_axis=s_axis,
+        include_future_features=True,
+        include_inward_loads=True,
+    )
+    assert feats_v5.shape == (num_envs, 23, MINIBRAIN_V4_FEATURE_DIM)
+    assert torch.isfinite(feats_v5).all()
 
     pd_action = compute_analytical_pd_lead_action(
         q_j=dof_pos,

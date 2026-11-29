@@ -441,10 +441,12 @@ class BaseAgent:
         checkpoint_name: str,
         inference_state_dict: Dict,
     ):
+        from protomotions.agents.utils.checkpoint_io import atomic_torch_save
+
         inference_checkpoint = self.root_dir / self.inference_checkpoint_name(
             checkpoint_name
         )
-        torch.save(inference_state_dict, inference_checkpoint)
+        atomic_torch_save(inference_state_dict, inference_checkpoint)
         log.info(f"Saved inference checkpoint: {inference_checkpoint}")
 
     def save(self, checkpoint_name: str = "last.ckpt", new_high_score: bool = False):
@@ -459,6 +461,8 @@ class BaseAgent:
             checkpoint_name: Name of checkpoint file (e.g., "last.ckpt" or "epoch_100.ckpt")
             new_high_score: Whether this is a new high score (will also save as score_based.ckpt)
         """
+        from protomotions.agents.utils.checkpoint_io import atomic_torch_save
+
         self.fabric.call("on_save_checkpoint_start", self)
 
         save_dir = self.root_dir
@@ -481,7 +485,7 @@ class BaseAgent:
             if self.fabric.global_rank in rank_to_task_id:
                 env_checkpoint = save_dir / f"env_{task_id}.ckpt"
                 env_state_dict = self.env.get_state_dict()
-                torch.save(env_state_dict, env_checkpoint)
+                atomic_torch_save(env_state_dict, env_checkpoint)
                 log.info(
                     f"Saved env checkpoint: {env_checkpoint}, rank {self.fabric.global_rank}"
                 )
@@ -498,7 +502,7 @@ class BaseAgent:
                         {},
                         model_state_dict=state_dict["model"],
                     )
-                torch.save(state_dict, save_dir / checkpoint_name)
+                atomic_torch_save(state_dict, save_dir / checkpoint_name)
                 log.info(f"Saved checkpoint: {save_dir / checkpoint_name}")
                 if inference_state_dict is not None:
                     self.save_inference_checkpoint(
@@ -521,7 +525,7 @@ class BaseAgent:
         score_error = None
         try:
             if new_high_score and self.fabric.global_rank == 0:
-                torch.save(state_dict, save_dir / "score_based.ckpt")
+                atomic_torch_save(state_dict, save_dir / "score_based.ckpt")
                 if inference_state_dict is not None:
                     self.save_inference_checkpoint(
                         "score_based.ckpt",

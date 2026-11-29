@@ -158,9 +158,11 @@ def build_all_components(
     Returns:
         Dict with keys: terrain, scene_lib, motion_lib, simulator
     """
-    # Create terrain (can be None)
+    # Create terrain (can be None). Size per-env buffers (e.g. height_points) for
+    # the flattened character row count (num_envs * num_characters) when > 1.
+    num_characters = max(1, int(getattr(simulator_config, "num_characters", 1)))
     terrain = build_terrain_from_config(
-        terrain_config, simulator_config.num_envs, device
+        terrain_config, simulator_config.num_envs * num_characters, device
     )
 
     # Select motions before any paired scene geometry or weight lookup.

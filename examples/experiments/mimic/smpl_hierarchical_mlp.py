@@ -29,6 +29,63 @@ from protomotions.envs.base_env.config import EnvConfig
 from protomotions.envs.diagnostics.edge_case_collector import EdgeCaseCollectorConfig
 from protomotions.robot_configs.base import RobotConfig
 from protomotions.simulator.base_simulator.config import SimulatorConfig
+from protomotions.utils.cli_utils import parse_bool
+
+
+def additional_experiment_arguments(parser: argparse.ArgumentParser):
+    """Add custom CLI arguments for Hierarchical SMPL experiments."""
+    parser.add_argument(
+        "--minibrain-checkpoint",
+        type=str,
+        default=None,
+        help="Optional path to pretrained SharedJointMiniBrain checkpoint.",
+    )
+    parser.add_argument(
+        "--include-inward-loads",
+        nargs="?",
+        const=True,
+        default=True,
+        type=parse_bool,
+        help="Enable v5 softmax support-blended inward + outward subtree loads in the 15..23 load slots.",
+    )
+    parser.add_argument(
+        "--gt-rel-rew-weight",
+        type=float,
+        default=0.15,
+        help="Additive Pelvis-relative body position reward weight (0.0 to disable; added on top of gt_rew=0.50).",
+    )
+    parser.add_argument(
+        "--freeze-minibrain",
+        nargs="?",
+        const=True,
+        default=True,
+        type=parse_bool,
+        help="Freeze SharedJointMiniBrain weights during Main Brain PPO training.",
+    )
+    parser.add_argument(
+        "--expose-minibrain-base-to-main",
+        nargs="?",
+        const=True,
+        default=True,
+        type=parse_bool,
+        help="Expose unadjusted Mini-Brain reflex command to Main Brain mu_model.",
+    )
+    parser.add_argument(
+        "--enable-extended-obs",
+        nargs="?",
+        const=True,
+        default=False,
+        type=parse_bool,
+        help="Include collision_primitives and stamina_obs in main_obs_keys.",
+    )
+    parser.add_argument(
+        "--use-contact-match-rew",
+        nargs="?",
+        const=True,
+        default=None,
+        type=parse_bool,
+        help="Override contact_match_rew inclusion.",
+    )
 
 
 def terrain_config(args: argparse.Namespace):
@@ -56,6 +113,7 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace = None) -> EnvCo
         collision_primitives_obs_factory,
         contact_match_rew_factory,
         dof_pos_rew_factory,
+        gt_rel_rew_factory,
         joint_load_obs_factory,
         max_coords_obs_factory,
         mimic_target_poses_max_coords_factory,
@@ -76,6 +134,10 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace = None) -> EnvCo
         )
     }
 
+    include_inward_loads = (
+        getattr(args, "include_inward_loads", True) if args is not None else True
+    )
+
     observation_components = {
         "max_coords_obs": max_coords_obs_factory(),
         "previous_actions": previous_actions_factory(history_steps=1),
@@ -84,9 +146,13 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace = None) -> EnvCo
         ),
         "collision_primitives": collision_primitives_obs_factory(),
         "stamina_obs": stamina_obs_factory(),
-        "joint_load_obs": joint_load_obs_factory(robot_cfg),
+        "joint_load_obs": joint_load_obs_factory(
+            robot_cfg, include_inward_loads=include_inward_loads
+        ),
         "minibrain_features": minibrain_features_obs_factory(
-            robot_cfg, include_future_features=True
+            robot_cfg,
+            include_future_features=True,
+            include_inward_loads=include_inward_loads,
         ),
     }
 
@@ -111,10 +177,19 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace = None) -> EnvCo
         "dof_pos_rew": dof_pos_rew_factory(weight=0.15, coefficient=-5.0),
         "pow_rew": pow_rew_factory(weight=-1e-5, min_value=-0.5),
     }
-    motion_file = str(getattr(args, "motion_file", "") or "")
+    gt_rel_rew_weight = (
+        float(getattr(args, "gt_rel_rew_weight", 0.15)) if args is not None else 0.15
+    )
+    if gt_rel_rew_weight > 0.0:
+        non_root_body_indices = list(range(1, robot_cfg.kinematic_info.num_bodies))
+        reward_components["gt_rel_rew"] = gt_rel_rew_factory(
+            weight=gt_rel_rew_weight,
+            coefficient=-35.0,
+            body_indices=non_root_body_indices,
+        )
     use_contact_match = getattr(args, "use_contact_match_rew", None)
     if use_contact_match is None:
-        use_contact_match = not motion_file.endswith(".motion")
+        use_contact_match = True
     if use_contact_match:
         reward_components["contact_match_rew"] = contact_match_rew_factory(
             weight=-0.1, zero_during_grace_period=True
@@ -172,7 +247,9 @@ def agent_config(
         getattr(args, "minibrain_checkpoint", None) if args is not None else None
     )
     if minibrain_checkpoint is None:
-        if os.path.exists("checkpoints/smpl_minibrain_v4.pt"):
+        if include_inward_loads and os.path.exists("checkpoints/smpl_minibrain_v5.pt"):
+            minibrain_checkpoint = "checkpoints/smpl_minibrain_v5.pt"
+        elif os.path.exists("checkpoints/smpl_minibrain_v4.pt"):
             minibrain_checkpoint = "checkpoints/smpl_minibrain_v4.pt"
         elif os.path.exists("checkpoints/smpl_minibrain.pt"):
             minibrain_checkpoint = "checkpoints/smpl_minibrain.pt"

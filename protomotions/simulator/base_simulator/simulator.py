@@ -300,11 +300,19 @@ class Simulator(RecordingMixin, ABC):
             push_cfg = self.config.domain_randomization.push
 
         self._push_enabled = push_cfg is not None
+        self._push_count_total = 0
 
         if self._push_enabled:
             self._simulation_time = torch.zeros(self.num_envs, device=self.device)
             self._push_next_time = torch.zeros(self.num_envs, device=self.device)
             self._push_interval_range = push_cfg.push_interval_range
+            self._push_episode_prob = float(
+                getattr(push_cfg, "episode_probability", 1.0)
+            )
+            self._push_episode_enabled = (
+                torch.rand(self.num_envs, device=self.device)
+                < self._push_episode_prob
+            )
             self._push_max_lin_vel = torch.tensor(
                 push_cfg.max_linear_velocity, device=self.device, dtype=torch.float
             )
@@ -333,6 +341,8 @@ class Simulator(RecordingMixin, ABC):
             return
 
         due_mask = self._simulation_time >= self._push_next_time
+        if hasattr(self, "_push_episode_enabled"):
+            due_mask = due_mask & self._push_episode_enabled
         if not due_mask.any():
             return
 
@@ -347,6 +357,9 @@ class Simulator(RecordingMixin, ABC):
         ) * self._push_max_ang_vel
 
         self._apply_root_velocity_impulse(lin_vel, ang_vel, due_env_ids)
+        self._push_count_total = getattr(self, "_push_count_total", 0) + int(
+            num_due
+        )
         self._schedule_push(due_env_ids)
 
     @abstractmethod
@@ -943,6 +956,11 @@ class Simulator(RecordingMixin, ABC):
         # Reset push randomization state for reset environments
         if self._push_enabled:
             self._simulation_time[env_ids] = 0.0
+            if hasattr(self, "_push_episode_enabled"):
+                prob = float(getattr(self, "_push_episode_prob", 1.0))
+                self._push_episode_enabled[env_ids] = (
+                    torch.rand(len(env_ids), device=self.device) < prob
+                )
             self._schedule_push(env_ids)
 
         # Reset projectiles for reset environments. Projectiles are per physical

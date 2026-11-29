@@ -449,6 +449,14 @@ class PushDomainRandomizationConfig:
         default=(1.0, 3.0),
         metadata={"help": "Range (min, max) in seconds between pushes."},
     )
+    episode_probability: float = field(
+        default=1.0,
+        metadata={
+            "help": "Per-episode probability of enabling push perturbations.",
+            "min": 0.0,
+            "max": 1.0,
+        },
+    )
     max_linear_velocity: Tuple[float, float, float] = field(
         default=(0.0, 0.0, 0.0),
         metadata={"help": "Max linear velocity impulse (x, y, z) in m/s."},
@@ -680,6 +688,16 @@ class SimulatorConfig:
         metadata={
             "help": "Initial IsaacLab articulation-circle radius before the first environment reset.",
             "min": 0.0,
+        },
+    )
+    opponent_contact_probes: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True and num_characters == 2, attach contact sensors on "
+                "L_Hand, R_Hand, Chest, L_Ankle, R_Ankle, L_Toe, R_Toe filtered "
+                "against the opposing character's bodies."
+            )
         },
     )
     sim: SimParams = field(

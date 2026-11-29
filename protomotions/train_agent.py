@@ -809,6 +809,14 @@ def main():
         loggers.append(build_wandb_logger_config(args, save_dir, wandb_id))
 
     callbacks = []
+    deadline = os.environ.get("PROTOMOTIONS_TRAINING_DEADLINE")
+    if deadline is not None:
+        callbacks.append(
+            {
+                "_target_": "protomotions.agents.callbacks.training_deadline.TrainingDeadline",
+                "deadline": float(deadline),
+            }
+        )
     if args.use_slurm:
         callbacks.append(
             {

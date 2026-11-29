@@ -709,7 +709,17 @@ def calc_heading(q: Tensor, w_last: bool) -> Tensor:
     ref_dir[..., 0] = 1
     rot_dir = quat_rotate(q, ref_dir, w_last)
 
-    heading = torch.atan2(rot_dir[..., 1], rot_dir[..., 0])
+    # Guard against gimbal-lock singularity when the body is pitched ~90 degrees
+    # (lying facedown or faceup so local +X points nearly straight along world +/-Z).
+    # Blending in -rx_z * (rx_z^2) * rz smoothly transitions to the local +Z/-Z spine
+    # axis in the horizontal plane while having <0.02 deg effect during upright motion.
+    up_dir = torch.zeros_like(q[..., 0:3])
+    up_dir[..., 2] = 1
+    rot_up = quat_rotate(q, up_dir, w_last)
+    rx_z = rot_dir[..., 2:3]
+    horiz_dir = rot_dir - (rx_z * rx_z * rx_z) * rot_up
+
+    heading = torch.atan2(horiz_dir[..., 1], horiz_dir[..., 0])
     return heading
 
 

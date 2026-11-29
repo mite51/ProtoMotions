@@ -186,11 +186,13 @@ def joint_load_obs_factory(
     momentum_scale: float = 0.1,
     mass_scale: float = 0.05,
     inertia_scale: float = 0.5,
+    include_inward_loads: bool = False,
 ) -> MdpComponent:
     """Factory for the analytical subtree load observation (`[num_envs, num_joints * 8]`).
 
     Computes per-joint gravitational torque, subtree angular momentum, static subtree
-    mass, and dynamic effective inertia in each joint's local parent frame.
+    mass, and dynamic effective inertia in each joint's local parent frame (support-blended
+    with inward/proximal loads in v5 when `include_inward_loads=True`).
     """
     from protomotions.envs.obs.joint_load_obs import (
         build_subtree_topology,
@@ -210,6 +212,7 @@ def joint_load_obs_factory(
         },
         static_params={
             "subtree_mask": topology.subtree_mask,
+            "subtree_mask_in": topology.subtree_mask_in,
             "body_masses": topology.body_masses,
             "joint_body_indices": topology.joint_body_indices,
             "parent_body_indices": topology.parent_body_indices,
@@ -219,6 +222,7 @@ def joint_load_obs_factory(
             "momentum_scale": momentum_scale,
             "mass_scale": mass_scale,
             "inertia_scale": inertia_scale,
+            "include_inward_loads": include_inward_loads,
         },
     )
 
@@ -234,6 +238,7 @@ def _compute_minibrain_features_from_mimic_context(
     body_ang_vel: torch.Tensor,
     body_stamina: Optional[torch.Tensor] = None,
     subtree_mask: Optional[torch.Tensor] = None,
+    subtree_mask_in: Optional[torch.Tensor] = None,
     body_masses_t: Optional[torch.Tensor] = None,
     joint_body_indices: Optional[torch.Tensor] = None,
     parent_body_indices: Optional[torch.Tensor] = None,
@@ -249,6 +254,7 @@ def _compute_minibrain_features_from_mimic_context(
     mass_scale: float = 0.05,
     inertia_scale: float = 0.5,
     include_future_features: bool = False,
+    include_inward_loads: bool = False,
 ) -> torch.Tensor:
     """Top-level picklable compute kernel for `minibrain_features_obs_factory`."""
     from protomotions.envs.obs.joint_load_obs import compute_minibrain_joint_features
@@ -265,6 +271,7 @@ def _compute_minibrain_features_from_mimic_context(
         body_vel=body_vel,
         body_ang_vel=body_ang_vel,
         subtree_mask=subtree_mask,
+        subtree_mask_in=subtree_mask_in,
         body_masses=body_masses_t,
         joint_body_indices=joint_body_indices,
         parent_body_indices=parent_body_indices,
@@ -283,6 +290,7 @@ def _compute_minibrain_features_from_mimic_context(
         future_q_des=future_dof_pos if future_dof_pos.dim() == 3 else None,
         future_dq_des=future_dof_vel if future_dof_vel.dim() == 3 else None,
         include_future_features=include_future_features,
+        include_inward_loads=include_inward_loads,
     )
     return feats_3d.reshape(dof_pos.shape[0], -1)
 
@@ -296,8 +304,9 @@ def minibrain_features_obs_factory(
     mass_scale: float = 0.05,
     inertia_scale: float = 0.5,
     include_future_features: bool = False,
+    include_inward_loads: bool = False,
 ) -> MdpComponent:
-    """Factory for the `[num_envs, num_joints, 34]` (or `46` in v4) per-joint Mini-Brain feature tensor.
+    """Factory for the `[num_envs, num_joints, 34]` (or `46` in v4/v5) per-joint Mini-Brain feature tensor.
 
     Binds current state, future reference targets (`EnvContext.mimic.future_dof_pos`),
     per-body stamina (`EnvContext.body_stamina`), and static SMPL subtree topology.
@@ -322,6 +331,7 @@ def minibrain_features_obs_factory(
         },
         static_params={
             "subtree_mask": topology.subtree_mask,
+            "subtree_mask_in": topology.subtree_mask_in,
             "body_masses_t": topology.body_masses,
             "joint_body_indices": topology.joint_body_indices,
             "parent_body_indices": topology.parent_body_indices,
@@ -337,6 +347,7 @@ def minibrain_features_obs_factory(
             "mass_scale": mass_scale,
             "inertia_scale": inertia_scale,
             "include_future_features": include_future_features,
+            "include_inward_loads": include_inward_loads,
         },
     )
 

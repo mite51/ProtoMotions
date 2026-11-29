@@ -221,6 +221,7 @@ def export(checkpoint: Path, output: Path, replay=None):
         robot=dict(mjcf_path=robot.asset.asset_file_name, body_names=body_names, joint_names=joints),
         metadata=dict(checkpoint=str(checkpoint.resolve()), epoch=ckpt.get("epoch"),
                       step_count=ckpt.get("step_count"), minibrain_weights="embedded_in_actor_checkpoint",
+                      minibrain_feature_dim=actor.minibrain.config.feature_dim,
                       main_residual_radians=actor.config.residual_pose_scale,
                       local_residual_radians=actor.minibrain.config.max_residual_offset),
     )

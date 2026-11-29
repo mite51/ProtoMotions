@@ -61,6 +61,7 @@ from protomotions.envs.obs.joint_load_obs import (
     compute_analytical_pd_lead_action,
     compute_analytical_subtree_load,
     compute_minibrain_joint_features,
+    compute_support_blended_subtree_load,
 )
 from protomotions.robot_configs.smpl import SmplRobotConfig
 from protomotions.utils.rotations import (
@@ -106,6 +107,13 @@ class MiniBrainTrainerConfig:
     stamina_min: float = 0.2
     stamina_max: float = 1.0
     lockout_prob: float = 0.2
+    randomize_body_masses: bool = True
+    mass_scale_min: float = 0.70
+    mass_scale_max: float = 1.50
+    leaf_payload_prob: float = 0.50
+    leaf_payload_max_kg: float = 12.0
+    unmodeled_mass_noise_std: float = 0.20
+    include_inward_loads: bool = True
 
     # Mode A (Differentiable Surrogate) hyperparameters
     lr_policy: float = 3e-3
@@ -242,6 +250,12 @@ def sample_perturbed_smpl_reset(
     edge_case_collector: Optional[EdgeCaseCollector] = None,
     edge_case_prob: float = 0.0,
     motion_lib: Optional[Any] = None,
+    randomize_body_masses: bool = False,
+    mass_scale_min: float = 0.70,
+    mass_scale_max: float = 1.50,
+    leaf_payload_prob: float = 0.50,
+    leaf_payload_max_kg: float = 12.0,
+    unmodeled_mass_noise_std: float = 0.20,
     device: Union[str, torch.device] = "cpu",
     generator: Optional[torch.Generator] = None,
 ) -> Dict[str, Tensor]:
@@ -562,6 +576,40 @@ def sample_perturbed_smpl_reset(
 
             is_edge_case_replay[replay_ids] = True
 
+    # Sample per-environment body masses (and optional leaf payloads on L_Toe=4, R_Toe=8,Head=13, L_Hand=18, R_Hand=23)
+    num_bodies = topology.num_bodies
+    base_masses = topology.body_masses.to(device=dev, dtype=torch.float32).unsqueeze(0).expand(num_envs, num_bodies).clone()
+    if randomize_body_masses and regime is None:
+        u_mass = torch.rand((num_envs, num_bodies), generator=generator, device=dev, dtype=torch.float32)
+        scale_m = mass_scale_min + (mass_scale_max - mass_scale_min) * u_mass
+        obs_body_masses = base_masses * scale_m
+        if leaf_payload_prob > 0.0 and leaf_payload_max_kg > 0.0:
+            leaf_indices = [b for b in (4, 8, 13, 18, 23) if b < num_bodies]
+            if leaf_indices:
+                has_payload = (
+                    torch.rand((num_envs, len(leaf_indices)), generator=generator, device=dev, dtype=torch.float32)
+                    < leaf_payload_prob
+                ).to(torch.float32)
+                payload_kg = (
+                    torch.rand((num_envs, len(leaf_indices)), generator=generator, device=dev, dtype=torch.float32)
+                    * leaf_payload_max_kg
+                    * has_payload
+                )
+                for idx_i, b_leaf in enumerate(leaf_indices):
+                    obs_body_masses[:, b_leaf] = obs_body_masses[:, b_leaf] + payload_kg[:, idx_i]
+        if unmodeled_mass_noise_std > 0.0:
+            unmod_factor = (
+                1.0
+                + torch.randn((num_envs, num_bodies), generator=generator, device=dev, dtype=torch.float32)
+                * unmodeled_mass_noise_std
+            ).clamp(0.5, 2.0)
+            phys_body_masses = obs_body_masses * unmod_factor
+        else:
+            phys_body_masses = obs_body_masses.clone()
+    else:
+        obs_body_masses = base_masses
+        phys_body_masses = base_masses.clone()
+
     return {
         "q_init": q_init,
         "dq_init": dq_init,
@@ -576,6 +624,8 @@ def sample_perturbed_smpl_reset(
         "s_axis": s_axis,
         "body_stamina": body_stamina,
         "dof_active_mask": dof_active_mask,
+        "obs_body_masses": obs_body_masses,
+        "phys_body_masses": phys_body_masses,
         "is_edge_case_replay": is_edge_case_replay,
     }
 
@@ -727,6 +777,14 @@ class SyntheticSMPLPhysicsEnv:
         self.root_ang_vel = reset_dict["root_ang_vel"].detach().clone().to(self.device)
         self.s_axis = reset_dict["s_axis"].detach().clone().to(self.device)
         self.num_envs = int(self.q.shape[0])
+        if "obs_body_masses" in reset_dict:
+            self.obs_body_masses = reset_dict["obs_body_masses"].detach().clone().to(self.device)
+        else:
+            self.obs_body_masses = self.topology.body_masses
+        if "phys_body_masses" in reset_dict:
+            self.phys_body_masses = reset_dict["phys_body_masses"].detach().clone().to(self.device)
+        else:
+            self.phys_body_masses = self.obs_body_masses
         self.update_forward_kinematics()
 
     def compute_load_and_features(
@@ -736,22 +794,41 @@ class SyntheticSMPLPhysicsEnv:
         future_q_des: Optional[Tensor] = None,
         future_dq_des: Optional[Tensor] = None,
         include_future_features: bool = False,
+        include_inward_loads: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Compute analytical subtree load and `[E, 23, 34 or 46]` Mini-Brain features."""
-        tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
-            compute_analytical_subtree_load(
-                body_pos=self.body_pos,
-                body_rot=self.body_rot,
-                body_vel=self.body_vel,
-                body_ang_vel=self.body_ang_vel,
-                subtree_mask=self.topology.subtree_mask,
-                body_masses=self.topology.body_masses,
-                joint_body_indices=self.topology.joint_body_indices,
-                parent_body_indices=self.topology.parent_body_indices,
-                w_last=True,
-                body_com_offset=self.topology.body_com_offset,
+        obs_masses = getattr(self, "obs_body_masses", self.topology.body_masses)
+        if include_inward_loads:
+            tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+                compute_support_blended_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask_out=self.topology.subtree_mask,
+                    body_masses=obs_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                    subtree_mask_in=self.topology.subtree_mask_in,
+                )
             )
-        )
+        else:
+            tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+                compute_analytical_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask=self.topology.subtree_mask,
+                    body_masses=obs_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                )
+            )
         vel_pred_error = self.dq - self.dq_expected
         joint_features = compute_minibrain_joint_features(
             dof_pos=self.q.reshape(self.num_envs, -1),
@@ -763,12 +840,14 @@ class SyntheticSMPLPhysicsEnv:
             body_vel=self.body_vel,
             body_ang_vel=self.body_ang_vel,
             topology=self.topology,
+            body_masses=obs_masses,
             s_axis=self.s_axis,
             vel_pred_error=vel_pred_error,
             w_last=True,
             future_q_des=future_q_des,
             future_dq_des=future_dq_des,
             include_future_features=include_future_features,
+            include_inward_loads=include_inward_loads,
         )
         return (
             joint_features,
@@ -778,15 +857,8 @@ class SyntheticSMPLPhysicsEnv:
             effective_inertia,
         )
 
-    def step(self, u_pd: Tensor) -> Tuple[Tensor, Tensor]:
-        """Step semi-implicit Euler joint dynamics for `self.dt` across `self.substeps`.
-
-        Args:
-            u_pd: PD target angles `[E, 69]` or `[E, 23, 3]`.
-
-        Returns:
-            Tuple `(q_next, dq_next)` each of shape `[E, 23, 3]`.
-        """
+    def step(self, u_pd: Tensor, include_inward_loads: bool = False) -> Tuple[Tensor, Tensor]:
+        """Step semi-implicit Euler joint dynamics for `self.dt` across `self.substeps`."""
         E = self.num_envs
         u_pd_3d = u_pd.reshape(E, self.num_joints, 3).to(
             device=self.device, dtype=torch.float32
@@ -799,27 +871,78 @@ class SyntheticSMPLPhysicsEnv:
         effort_lim = self.topology.effort_limit.unsqueeze(0)  # [1, 23, 3]
         lim_lo = self.topology.dof_limits_lower.unsqueeze(0)
         lim_hi = self.topology.dof_limits_upper.unsqueeze(0)
-        subtree_m = self.topology.subtree_masses.view(1, self.num_joints, 1)
 
         dt_sub = self.dt / float(self.substeps)
+        obs_masses = getattr(self, "obs_body_masses", self.topology.body_masses)
+        phys_masses = getattr(self, "phys_body_masses", obs_masses)
 
-        # Compute analytical subtree load at the start of the step
-        tau_grav_local, ang_momentum_local, _, effective_inertia = (
-            compute_analytical_subtree_load(
-                body_pos=self.body_pos,
-                body_rot=self.body_rot,
-                body_vel=self.body_vel,
-                body_ang_vel=self.body_ang_vel,
-                subtree_mask=self.topology.subtree_mask,
-                body_masses=self.topology.body_masses,
-                joint_body_indices=self.topology.joint_body_indices,
-                parent_body_indices=self.topology.parent_body_indices,
-                w_last=True,
-                body_com_offset=self.topology.body_com_offset,
+        # Compute expected analytical load (using obs_masses) and true physics load (using phys_masses)
+        if include_inward_loads:
+            tau_grav_obs, _, subtree_m_obs, eff_inertia_obs = (
+                compute_support_blended_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask_out=self.topology.subtree_mask,
+                    body_masses=obs_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                    subtree_mask_in=self.topology.subtree_mask_in,
+                )
             )
-        )
+            tau_grav_local, ang_momentum_local, subtree_m, effective_inertia = (
+                compute_support_blended_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask_out=self.topology.subtree_mask,
+                    body_masses=phys_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                    subtree_mask_in=self.topology.subtree_mask_in,
+                )
+            )
+        else:
+            tau_grav_obs, _, subtree_m_obs, eff_inertia_obs = (
+                compute_analytical_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask=self.topology.subtree_mask,
+                    body_masses=obs_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                )
+            )
+            tau_grav_local, ang_momentum_local, subtree_m, effective_inertia = (
+                compute_analytical_subtree_load(
+                    body_pos=self.body_pos,
+                    body_rot=self.body_rot,
+                    body_vel=self.body_vel,
+                    body_ang_vel=self.body_ang_vel,
+                    subtree_mask=self.topology.subtree_mask,
+                    body_masses=phys_masses,
+                    joint_body_indices=self.topology.joint_body_indices,
+                    parent_body_indices=self.topology.parent_body_indices,
+                    w_last=True,
+                    body_com_offset=self.topology.body_com_offset,
+                )
+            )
 
-        # Effective per-joint rotational inertia in physical units (kg * m^2)
+        inertia_j_obs = (
+            0.60 * kp * (self.dt * self.dt)
+            + 0.03 * subtree_m_obs
+            + 0.15 * eff_inertia_obs
+        ).clamp_min(0.10)
         inertia_j = (
             0.60 * kp * (self.dt * self.dt)
             + 0.03 * subtree_m
@@ -829,13 +952,14 @@ class SyntheticSMPLPhysicsEnv:
         q_curr = self.q
         dq_curr = self.dq * active_mask
 
-        # Record 1-step analytical expected velocity before external momentum coupling
+        # Record 1-step analytical expected velocity under obs_masses so unmodeled payload mismatch
+        # shows up in vel_pred_error = dq_actual - dq_expected
         tau_pd_0 = (self.s_axis * kp * wrap_to_pi(u_pd_3d - q_curr)).clamp(
             -effort_lim, effort_lim
         )
         self.dq_expected = (
-            (dq_curr + (self.dt / inertia_j) * (tau_pd_0 + tau_grav_local))
-            / (1.0 + (self.dt / inertia_j) * (self.s_axis * kd))
+            (dq_curr + (self.dt / inertia_j_obs) * (tau_pd_0 + tau_grav_obs))
+            / (1.0 + (self.dt / inertia_j_obs) * (self.s_axis * kd))
         ) * active_mask
 
         for _ in range(self.substeps):
@@ -936,6 +1060,12 @@ def collect_short_horizon_rollout(
         edge_case_collector=edge_case_collector,
         edge_case_prob=cfg.edge_case_prob,
         motion_lib=getattr(env, "motion_lib", None),
+        randomize_body_masses=cfg.randomize_body_masses,
+        mass_scale_min=cfg.mass_scale_min,
+        mass_scale_max=cfg.mass_scale_max,
+        leaf_payload_prob=cfg.leaf_payload_prob,
+        leaf_payload_max_kg=cfg.leaf_payload_max_kg,
+        unmodeled_mass_noise_std=cfg.unmodeled_mass_noise_std,
         device=env.device,
         generator=generator,
     )
@@ -977,6 +1107,7 @@ def collect_short_horizon_rollout(
                 future_q_des=fq_t,
                 future_dq_des=fdq_t,
                 include_future_features=use_v4_future,
+                include_inward_loads=cfg.include_inward_loads,
             )
 
             mb_out = minibrain(
@@ -1042,7 +1173,9 @@ def collect_short_horizon_rollout(
             q_base = torch.where(active_mask > 0.5, q_des_t, q_t)
             u_pd_exec = (q_base + exec_delta_u).reshape(cfg.num_envs, -1)
 
-            q_next, dq_next = env.step(u_pd_exec)
+            q_next, dq_next = env.step(
+                u_pd_exec, include_inward_loads=cfg.include_inward_loads
+            )
 
             # Per-joint short-horizon reward r_{e,j}
             q_err_sq = ((wrap_to_pi(q_next - q_des_t) * active_mask) ** 2).sum(dim=-1)
@@ -1076,6 +1209,7 @@ def collect_short_horizon_rollout(
             future_q_des=reset_data["q_future_seq"][:, -1] if "q_future_seq" in reset_data else None,
             future_dq_des=reset_data["dq_future_seq"][:, -1] if "dq_future_seq" in reset_data else None,
             include_future_features=use_v4_future,
+            include_inward_loads=cfg.include_inward_loads,
         )
         if minibrain.value_head is not None:
             bootstrap_value = minibrain.evaluate_value(final_features).squeeze(-1)

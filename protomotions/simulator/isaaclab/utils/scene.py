@@ -174,8 +174,21 @@ class SceneCfg(InteractiveSceneCfg):
 
         # Derive USD from the robot MJCF via IsaacLab 3 MjcfConverter.
         robot_usd_path = convert_robot_mjcf_to_usd(robot_config.asset)
-        contact_body_names = (
-            robot_config.contact_bodies if activate_contact_sensors else []
+        opponent_probe_bodies = (
+            ("L_Hand", "R_Hand", "Chest", "L_Ankle", "R_Ankle", "L_Toe", "R_Toe")
+            if getattr(config, "opponent_contact_probes", False)
+            and getattr(config, "num_characters", 1) == 2
+            else ()
+        )
+        contact_body_names = list(
+            dict.fromkeys(
+                list(
+                    robot_config.contact_bodies
+                    if activate_contact_sensors
+                    else []
+                )
+                + list(robot_config.kinematic_info.body_names if opponent_probe_bodies else [])
+            )
         )
         articulation_root_prim_path, body_prim_paths = resolve_robot_prim_paths(
             robot_usd_path,
@@ -274,6 +287,28 @@ class SceneCfg(InteractiveSceneCfg):
                             f"contact_sensor_{_attr_name(char_idx)}_{body_name}"
                         )
                     setattr(self, sensor_attr, contact_sensor_cfg)
+
+            if opponent_probe_bodies:
+                opp_robot_name = _robot_name(1 - char_idx)
+                opp_filter = [
+                    contact_sensor_prim_path(b, body_prim_paths).replace(
+                        "/Robot/", f"/{opp_robot_name}/"
+                    )
+                    for b in robot_config.kinematic_info.body_names
+                ]
+                for probe_body in opponent_probe_bodies:
+                    probe_cfg = ContactSensorCfg(
+                        prim_path=contact_sensor_prim_path(
+                            probe_body, body_prim_paths
+                        ).replace("/Robot/", f"/{robot_name}/"),
+                        filter_prim_paths_expr=opp_filter,
+                        history_length=config.sim.decimation,
+                    )
+                    setattr(
+                        self,
+                        f"opponent_probe_{char_idx}_{probe_body}",
+                        probe_cfg,
+                    )
 
         if terrain is not None:
             terrain_physics_material = sim_utils.RigidBodyMaterialCfg(

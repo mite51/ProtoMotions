@@ -219,6 +219,27 @@ class EnvConfig:
             )
         },
     )
+    body_stamina_probability: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Per-episode probability of sampling randomized stamina when "
+                "``randomize_body_stamina`` is True; remaining episodes use 1.0."
+            ),
+            "min": 0.0,
+            "max": 1.0,
+        },
+    )
+    character_fixed_reference_offsets: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True, preserve the reference motion's authored XY offsets "
+                "between characters in a multi-character scene (e.g. paired "
+                "opposite-facing attacks) instead of re-centering onto a random ring."
+            )
+        },
+    )
     # --- Multi-character self-play (Phase 5) -------------------------------------
     # The number of characters per scene (N) is set on the *simulator* config
     # (SimulatorConfig.num_characters); the env reads it from the simulator. These

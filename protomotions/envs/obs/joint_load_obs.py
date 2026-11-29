@@ -65,15 +65,35 @@ class SubtreeTopology:
 
     joint_body_indices: Tensor  # [J] (long): articulated body indices (1..23 for SMPL)
     parent_body_indices: Tensor  # [J] (long): parent body index for each articulated body
-    subtree_mask: Tensor  # [J, B] (float32): 1.0 if body b is in subtree of joint j
+    subtree_mask: Tensor  # [J, B] (float32): 1.0 if body b is in outward subtree of joint j
     body_masses: Tensor  # [B] (float32): mass of each rigid body
-    subtree_masses: Tensor  # [J] (float32): subtree_mask @ body_masses
+    subtree_masses: Tensor  # [J] (float32): subtree_mask_out @ body_masses
     kp: Tensor  # [J, 3] (float32): joint PD stiffness per axis
     kd: Tensor  # [J, 3] (float32): joint PD damping per axis
     effort_limit: Tensor  # [J, 3] (float32): actuator effort limit per axis
     dof_limits_lower: Tensor  # [J, 3] (float32): lower joint angle limits (rad)
     dof_limits_upper: Tensor  # [J, 3] (float32): upper joint angle limits (rad)
     body_com_offset: Optional[Tensor] = None  # [B, 3] (float32): local CoM offset (ipos) per body
+    subtree_mask_in: Optional[Tensor] = None  # [J, B] (float32): 1.0 if body b is in inward/proximal subtree (1 - subtree_mask_out)
+    subtree_masses_in: Optional[Tensor] = None  # [J] (float32): subtree_mask_in @ body_masses
+
+    def __post_init__(self) -> None:
+        if self.subtree_mask_in is None:
+            self.subtree_mask_in = 1.0 - self.subtree_mask
+        if self.subtree_masses_in is None:
+            self.subtree_masses_in = torch.matmul(
+                self.subtree_mask_in, self.body_masses
+            )
+
+    @property
+    def subtree_mask_out(self) -> Tensor:
+        """Outward (distal) descendant subtree mask `[J, B]`."""
+        return self.subtree_mask
+
+    @property
+    def subtree_masses_out(self) -> Tensor:
+        """Outward (distal) descendant subtree masses `[J]`."""
+        return self.subtree_masses
 
     @property
     def num_joints(self) -> int:
@@ -107,6 +127,16 @@ class SubtreeTopology:
             body_com_offset=(
                 self.body_com_offset.to(**float_kwargs)
                 if self.body_com_offset is not None
+                else None
+            ),
+            subtree_mask_in=(
+                self.subtree_mask_in.to(**float_kwargs)
+                if self.subtree_mask_in is not None
+                else None
+            ),
+            subtree_masses_in=(
+                self.subtree_masses_in.to(**float_kwargs)
+                if self.subtree_masses_in is not None
                 else None
             ),
         )
@@ -393,14 +423,17 @@ def compute_analytical_subtree_load(
     r_jb = c_b.unsqueeze(1) - p_j.unsqueeze(2)
     v_rel = v_b.unsqueeze(1) - v_j.unsqueeze(2)
 
-    # Subtree mass weights S_{j, b} * m_b: [J, B]
-    mask_f = subtree_mask.to(device=body_pos.device, dtype=body_pos.dtype)
-    masses_f = body_masses.to(device=body_pos.device, dtype=body_pos.dtype)
-    mask_mass = mask_f * masses_f.unsqueeze(0)  # [J, B]
+    # Subtree mass weights S_{j, b} * m_{e, b}: [E, J, B]
+    mask_f = subtree_mask.to(device=body_pos.device, dtype=body_pos.dtype)  # [J, B]
+    masses_f = body_masses.to(device=body_pos.device, dtype=body_pos.dtype)  # [B] or [E, B]
+    if masses_f.dim() == 1:
+        mask_mass = (mask_f * masses_f.unsqueeze(0)).unsqueeze(0)  # [1, J, B]
+    else:
+        mask_mass = mask_f.unsqueeze(0) * masses_f.unsqueeze(1)  # [E, J, B]
 
     # 1. Subtree gravitational torque in world frame:
     # sum_{b in Subtree(j)} (p_b - p_j) x (m_b * g) = (sum_{b} m_b (p_b - p_j)) x g
-    weighted_r = (r_jb * mask_mass.unsqueeze(0).unsqueeze(-1)).sum(dim=2)  # [E, J, 3]
+    weighted_r = (r_jb * mask_mass.unsqueeze(-1)).sum(dim=2)  # [E, J, 3]
     g_expanded = g_world.expand(num_envs, num_joints, 3)
     tau_grav_world = torch.cross(weighted_r, g_expanded, dim=-1)  # [E, J, 3]
 
@@ -409,7 +442,7 @@ def compute_analytical_subtree_load(
     orbital_cross = torch.cross(r_jb, v_rel, dim=-1)  # [E, J, B, 3]
     spin_term = 0.02 * body_ang_vel.unsqueeze(1).expand_as(orbital_cross)
     ang_mom_world = (
-        (orbital_cross + spin_term) * mask_mass.unsqueeze(0).unsqueeze(-1)
+        (orbital_cross + spin_term) * mask_mass.unsqueeze(-1)
     ).sum(dim=2)  # [E, J, 3]
 
     # Rotate world torque and angular momentum into parent body frame
@@ -423,19 +456,178 @@ def compute_analytical_subtree_load(
     ).reshape(num_envs, num_joints, 3)
 
     # 3. Static subtree mass: [E, J, 1]
-    subtree_mass_per_j = mask_mass.sum(dim=-1)  # [J]
     subtree_mass = (
-        subtree_mass_per_j.unsqueeze(0)
-        .unsqueeze(-1)
+        mask_mass.sum(dim=-1, keepdim=True)
         .expand(num_envs, num_joints, 1)
         .clone()
     )
 
     # 4. Dynamic effective inertia: sum_{b in Subtree(j)} m_b * ||p_b - p_j||^2: [E, J, 1]
     r_sq = (r_jb * r_jb).sum(dim=-1)  # [E, J, B]
-    effective_inertia = (r_sq * mask_mass.unsqueeze(0)).sum(dim=-1, keepdim=True)
+    effective_inertia = (r_sq * mask_mass).sum(dim=-1, keepdim=True)
 
     return tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia
+
+
+@torch.jit.script
+def compute_kinematic_support_weights(
+    body_pos: Tensor,
+    body_rot: Tensor,
+    body_vel: Tensor,
+    body_ang_vel: Tensor,
+    subtree_mask_out: Tensor,
+    gravity_vec: Optional[Tensor] = None,
+    w_last: bool = True,
+    body_com_offset: Optional[Tensor] = None,
+    sigma_h: float = 0.08,
+    sigma_v: float = 0.80,
+    air_slack: float = 0.15,
+) -> Tensor:
+    """Compute proprioceptive/kinematic softmax support-share weights `w_support` `[E, J, 1]` in `[0, 1]`.
+
+    Uses only Forward Kinematics body positions, velocities, and the gravity vector (no contact
+    sensors or terrain height map required):
+      1. Projects each body's CoM height `h_b >= 0` above the character's lowest body along `-g_hat`.
+      2. Computes per-body support affinity `s_b = exp(-(h_b / sigma_h)^2 - (||v_b|| / sigma_v)^2)`.
+      3. Normalizes across all bodies with flight-phase slack `air_slack`:
+         `p_b = s_b / (sum_k s_k + air_slack)`.
+      4. Sums `p_b` over each joint's outward subtree `Subtree_out(j)` so `w_support[e, j, 0]` is the
+         fraction of total body weight supported through joint `j`'s distal limb.
+    """
+    num_envs = body_pos.shape[0]
+    num_bodies = body_pos.shape[1]
+
+    if gravity_vec is None:
+        up_dir = torch.zeros(
+            (num_envs, 1, 3), device=body_pos.device, dtype=body_pos.dtype
+        )
+        up_dir[..., 2] = 1.0
+    elif gravity_vec.dim() == 1:
+        g_t = (
+            gravity_vec.to(device=body_pos.device, dtype=body_pos.dtype)
+            .unsqueeze(0)
+            .unsqueeze(0)
+            .expand(num_envs, 1, 3)
+        )
+        up_dir = -g_t / g_t.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-6)
+    elif gravity_vec.dim() == 2:
+        g_t = gravity_vec.to(
+            device=body_pos.device, dtype=body_pos.dtype
+        ).unsqueeze(1)
+        up_dir = -g_t / g_t.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-6)
+    else:
+        g_t = gravity_vec.to(device=body_pos.device, dtype=body_pos.dtype)
+        up_dir = -g_t / g_t.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-6)
+
+    if body_com_offset is not None:
+        com_local = (
+            body_com_offset.to(device=body_pos.device, dtype=body_pos.dtype)
+            .unsqueeze(0)
+            .expand(num_envs, num_bodies, 3)
+        )
+        com_world_offset = quat_rotate(
+            body_rot.reshape(-1, 4), com_local.reshape(-1, 3), w_last
+        ).reshape(num_envs, num_bodies, 3)
+        c_b = body_pos + com_world_offset
+        v_b = body_vel + torch.cross(body_ang_vel, com_world_offset, dim=-1)
+    else:
+        c_b = body_pos
+        v_b = body_vel
+
+    # Project body CoM positions onto upward direction -g_hat: [E, B]
+    z_proj = (c_b * up_dir.expand(num_envs, num_bodies, 3)).sum(dim=-1)
+    h_b = z_proj - z_proj.min(dim=-1, keepdim=True).values  # [E, B] >= 0
+
+    speed_sq = (v_b * v_b).sum(dim=-1)  # [E, B]
+    inv_sigma_h_sq = 1.0 / max(sigma_h * sigma_h, 1e-8)
+    inv_sigma_v_sq = 1.0 / max(sigma_v * sigma_v, 1e-8)
+
+    raw_score = torch.exp(-(h_b * h_b) * inv_sigma_h_sq - speed_sq * inv_sigma_v_sq)  # [E, B]
+    support_share_b = raw_score / (raw_score.sum(dim=-1, keepdim=True) + air_slack)  # [E, B]
+
+    mask_out_f = subtree_mask_out.to(device=body_pos.device, dtype=body_pos.dtype)  # [J, B]
+    w_support = torch.matmul(support_share_b, mask_out_f.t()).clamp(0.0, 1.0).unsqueeze(-1)  # [E, J, 1]
+    return w_support
+
+
+@torch.jit.script
+def compute_support_blended_subtree_load(
+    body_pos: Tensor,
+    body_rot: Tensor,
+    body_vel: Tensor,
+    body_ang_vel: Tensor,
+    subtree_mask_out: Tensor,
+    body_masses: Tensor,
+    joint_body_indices: Tensor,
+    parent_body_indices: Tensor,
+    gravity_vec: Optional[Tensor] = None,
+    w_last: bool = True,
+    body_com_offset: Optional[Tensor] = None,
+    subtree_mask_in: Optional[Tensor] = None,
+    sigma_h: float = 0.08,
+    sigma_v: float = 0.80,
+    air_slack: float = 0.15,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Compute v5 support-blended effective subtree load `(tau_grav_eff, ang_mom_eff, mass_eff, inertia_eff)`.
+
+    Blends outward open-chain load (`1 - w_support`) and reaction-signed inward closed-chain load
+    (`w_support`) using the softmax support-distribution weight `w_support`:
+      - `tau_grav_eff    = (1 - w_support) * tau_grav_out    - w_support * tau_grav_in`
+      - `ang_mom_eff     = (1 - w_support) * ang_mom_out     - w_support * ang_mom_in`
+      - `subtree_mass_eff= (1 - w_support) * subtree_mass_out+ w_support * subtree_mass_in`
+      - `inertia_eff     = (1 - w_support) * inertia_out     + w_support * inertia_in`
+    """
+    tau_out, mom_out, mass_out, inertia_out = compute_analytical_subtree_load(
+        body_pos=body_pos,
+        body_rot=body_rot,
+        body_vel=body_vel,
+        body_ang_vel=body_ang_vel,
+        subtree_mask=subtree_mask_out,
+        body_masses=body_masses,
+        joint_body_indices=joint_body_indices,
+        parent_body_indices=parent_body_indices,
+        gravity_vec=gravity_vec,
+        w_last=w_last,
+        body_com_offset=body_com_offset,
+    )
+    mask_in = (
+        subtree_mask_in
+        if subtree_mask_in is not None
+        else (1.0 - subtree_mask_out)
+    )
+    tau_in, mom_in, mass_in, inertia_in = compute_analytical_subtree_load(
+        body_pos=body_pos,
+        body_rot=body_rot,
+        body_vel=body_vel,
+        body_ang_vel=body_ang_vel,
+        subtree_mask=mask_in,
+        body_masses=body_masses,
+        joint_body_indices=joint_body_indices,
+        parent_body_indices=parent_body_indices,
+        gravity_vec=gravity_vec,
+        w_last=w_last,
+        body_com_offset=body_com_offset,
+    )
+    w_sup = compute_kinematic_support_weights(
+        body_pos=body_pos,
+        body_rot=body_rot,
+        body_vel=body_vel,
+        body_ang_vel=body_ang_vel,
+        subtree_mask_out=subtree_mask_out,
+        gravity_vec=gravity_vec,
+        w_last=w_last,
+        body_com_offset=body_com_offset,
+        sigma_h=sigma_h,
+        sigma_v=sigma_v,
+        air_slack=air_slack,
+    )
+    one_minus_w = 1.0 - w_sup
+    # Action-reaction sign: actuator torque acts + on child (opposing -tau_out) and - on parent (opposing +tau_in)
+    tau_eff = one_minus_w * tau_out - w_sup * tau_in
+    mom_eff = one_minus_w * mom_out - w_sup * mom_in
+    mass_eff = one_minus_w * mass_out + w_sup * mass_in
+    inertia_eff = one_minus_w * inertia_out + w_sup * inertia_in
+    return tau_eff, mom_eff, mass_eff, inertia_eff
 
 
 def compute_joint_load_obs(
@@ -454,23 +646,43 @@ def compute_joint_load_obs(
     mass_scale: float = 0.05,
     inertia_scale: float = 0.5,
     body_com_offset: Optional[Tensor] = None,
+    include_inward_loads: bool = False,
+    subtree_mask_in: Optional[Tensor] = None,
 ) -> Tensor:
     """Compute flat `[E, J * 8]` analytical joint load observation for `MdpComponent` binding."""
-    tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
-        compute_analytical_subtree_load(
-            body_pos=body_pos,
-            body_rot=body_rot,
-            body_vel=body_vel,
-            body_ang_vel=body_ang_vel,
-            subtree_mask=subtree_mask,
-            body_masses=body_masses,
-            joint_body_indices=joint_body_indices,
-            parent_body_indices=parent_body_indices,
-            gravity_vec=gravity_vec,
-            w_last=w_last,
-            body_com_offset=body_com_offset,
+    if include_inward_loads:
+        tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+            compute_support_blended_subtree_load(
+                body_pos=body_pos,
+                body_rot=body_rot,
+                body_vel=body_vel,
+                body_ang_vel=body_ang_vel,
+                subtree_mask_out=subtree_mask,
+                body_masses=body_masses,
+                joint_body_indices=joint_body_indices,
+                parent_body_indices=parent_body_indices,
+                gravity_vec=gravity_vec,
+                w_last=w_last,
+                body_com_offset=body_com_offset,
+                subtree_mask_in=subtree_mask_in,
+            )
         )
-    )
+    else:
+        tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+            compute_analytical_subtree_load(
+                body_pos=body_pos,
+                body_rot=body_rot,
+                body_vel=body_vel,
+                body_ang_vel=body_ang_vel,
+                subtree_mask=subtree_mask,
+                body_masses=body_masses,
+                joint_body_indices=joint_body_indices,
+                parent_body_indices=parent_body_indices,
+                gravity_vec=gravity_vec,
+                w_last=w_last,
+                body_com_offset=body_com_offset,
+            )
+        )
     per_joint_load = torch.cat(
         [
             tau_grav_local * torque_scale,
@@ -517,6 +729,8 @@ def compute_minibrain_joint_features(
     future_q_des: Optional[Tensor] = None,
     future_dq_des: Optional[Tensor] = None,
     include_future_features: bool = False,
+    include_inward_loads: bool = False,
+    subtree_mask_in: Optional[Tensor] = None,
 ) -> Tensor:
     """Assemble the `[E, J, 34]` (or `[E, J, 46]` in v4) per-joint feature tensor for `SharedJointMiniBrain`.
 
@@ -566,6 +780,8 @@ def compute_minibrain_joint_features(
     if topology is not None:
         if subtree_mask is None:
             subtree_mask = topology.subtree_mask
+        if subtree_mask_in is None:
+            subtree_mask_in = topology.subtree_mask_in
         if body_masses is None:
             body_masses = topology.body_masses
         if joint_body_indices is None:
@@ -656,21 +872,44 @@ def compute_minibrain_joint_features(
     ):
         j_idx_dev = joint_body_indices.to(device=device)
         p_idx_dev = parent_body_indices.to(device=device)
-        tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
-            compute_analytical_subtree_load(
-                body_pos=body_pos,
-                body_rot=body_rot,
-                body_vel=body_vel,
-                body_ang_vel=body_ang_vel,
-                subtree_mask=subtree_mask.to(device=device, dtype=dtype),
-                body_masses=body_masses.to(device=device, dtype=dtype),
-                joint_body_indices=j_idx_dev,
-                parent_body_indices=p_idx_dev,
-                gravity_vec=gravity_vec,
-                w_last=w_last,
-                body_com_offset=body_com_offset,
+        if include_inward_loads:
+            mask_in_dev = (
+                subtree_mask_in.to(device=device, dtype=dtype)
+                if subtree_mask_in is not None
+                else (1.0 - subtree_mask.to(device=device, dtype=dtype))
             )
-        )
+            tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+                compute_support_blended_subtree_load(
+                    body_pos=body_pos,
+                    body_rot=body_rot,
+                    body_vel=body_vel,
+                    body_ang_vel=body_ang_vel,
+                    subtree_mask_out=subtree_mask.to(device=device, dtype=dtype),
+                    body_masses=body_masses.to(device=device, dtype=dtype),
+                    joint_body_indices=j_idx_dev,
+                    parent_body_indices=p_idx_dev,
+                    gravity_vec=gravity_vec,
+                    w_last=w_last,
+                    body_com_offset=body_com_offset,
+                    subtree_mask_in=mask_in_dev,
+                )
+            )
+        else:
+            tau_grav_local, ang_momentum_local, subtree_mass, effective_inertia = (
+                compute_analytical_subtree_load(
+                    body_pos=body_pos,
+                    body_rot=body_rot,
+                    body_vel=body_vel,
+                    body_ang_vel=body_ang_vel,
+                    subtree_mask=subtree_mask.to(device=device, dtype=dtype),
+                    body_masses=body_masses.to(device=device, dtype=dtype),
+                    joint_body_indices=j_idx_dev,
+                    parent_body_indices=p_idx_dev,
+                    gravity_vec=gravity_vec,
+                    w_last=w_last,
+                    body_com_offset=body_com_offset,
+                )
+            )
 
         # Unit gravity vector in joint parent frame
         if gravity_vec is None:
@@ -908,10 +1147,14 @@ __all__ = [
     "MINIBRAIN_STATIC_PARAM_DIM",
     "MINIBRAIN_DYNAMIC_FEATURE_DIM",
     "MINIBRAIN_FEATURE_DIM",
+    "MINIBRAIN_V4_FUTURE_FEATURE_DIM",
+    "MINIBRAIN_V4_FEATURE_DIM",
     "SubtreeTopology",
     "estimate_mjcf_body_masses",
     "build_subtree_topology",
     "compute_analytical_subtree_load",
+    "compute_kinematic_support_weights",
+    "compute_support_blended_subtree_load",
     "compute_joint_load_obs",
     "compute_minibrain_joint_features",
     "compute_joint_minibrain_features",

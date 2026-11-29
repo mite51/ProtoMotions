@@ -137,6 +137,7 @@ class HierarchicalPPOActor(PPOActor):
                 * config.minibrain_config.dofs_per_joint
             )
         super().__init__(config)
+        self._register_load_state_dict_pre_hook(self._on_load_state_dict_pre_hook)
 
         if self.config.minibrain_features_key not in self.in_keys:
             self.in_keys = list(self.in_keys) + [self.config.minibrain_features_key]
@@ -181,6 +182,24 @@ class HierarchicalPPOActor(PPOActor):
                     last_linear.bias.zero_()
         self._main_brain_last_layer_scaled = True
         return True
+
+    def _on_load_state_dict_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        """Prevent step-0 0.01 rescaling from clobbering loaded checkpoint weights."""
+        self._main_brain_last_layer_scaled = True
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Ensure ``_main_brain_last_layer_scaled`` is marked True when loading a checkpoint."""
+        self._main_brain_last_layer_scaled = True
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def train(self, mode: bool = True) -> "HierarchicalPPOActor":
         """Keep ``self.minibrain`` in eval mode with frozen stats when ``freeze_minibrain=True``."""
