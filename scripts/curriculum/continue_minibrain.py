@@ -180,6 +180,40 @@ def prepare(parent_path: Path, output: Path, settings: dict) -> Path:
             setattr(target, parts[-1], value)
 
     configs["simulator"].experiment_name = output.name
+    if settings.get("sync_robot_control_limits", True):
+        from protomotions.robot_configs.smpl import SmplRobotConfig
+
+        fresh_smpl = SmplRobotConfig()
+        for j_name, c_info in configs["robot"].control.control_info.items():
+            if j_name in fresh_smpl.control.control_info:
+                c_info.effort_limit = fresh_smpl.control.control_info[
+                    j_name
+                ].effort_limit
+                c_info.velocity_limit = fresh_smpl.control.control_info[
+                    j_name
+                ].velocity_limit
+        if (
+            configs["env"].action_config is not None
+            and "effort_limit" in configs["env"].action_config
+        ):
+            configs["env"].action_config["effort_limit"] = torch.tensor(
+                [
+                    float(
+                        configs["robot"]
+                        .control.control_info[j]
+                        .effort_limit
+                    )
+                    for j in configs["robot"].kinematic_info.dof_names
+                ],
+                dtype=torch.float32,
+            )
+    if (
+        "gr_rew" in configs["env"].reward_components
+        and settings.get("sharpen_gr_rew", True)
+    ):
+        configs["env"].reward_components["gr_rew"].static_params[
+            "coefficient"
+        ] = -10.0
     if "push" in settings:
         from protomotions.simulator.base_simulator.config import (
             DomainRandomizationConfig,

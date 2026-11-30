@@ -41,7 +41,7 @@ if str(ROOT) not in sys.path:
 from scripts.curriculum.continue_minibrain import sha256
 
 DEFAULT_SOURCE = (
-    ROOT / "results/smpl_hierarchical_v5_blended_all_melee/last.ckpt"
+    ROOT / "results/smpl_hierarchical_v5_2000nm_all_melee/last.ckpt"
 )
 EXTENDED_ONNX_INPUT_NAMES = [
     "body_stamina",

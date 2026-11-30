@@ -134,19 +134,23 @@ class CurriculumEvaluator(MimicEvaluator):
             report["groups"][name] = values
 
         shares = settings.get("sampling_shares", {})
-        weights = self.motion_manager.motion_weights.clone()
-        for group, share in shares.items():
-            ids = torch.tensor(
-                settings["eval_groups"][group],
-                device=self.device,
-                dtype=torch.long,
-            )
-            if not len(ids):
-                continue
-            weights[ids] = (
-                weights[ids] / weights[ids].sum().clamp_min(1e-12) * share
-            )
-        self.motion_manager.update_sampling_weights(weights)
+        if shares:
+            weights = self.motion_manager.motion_weights.clone()
+            num_motions = max(weights.numel(), 1)
+            for group, share in shares.items():
+                ids = torch.tensor(
+                    settings["eval_groups"][group],
+                    device=self.device,
+                    dtype=torch.long,
+                )
+                if not len(ids):
+                    continue
+                weights[ids] = (
+                    weights[ids]
+                    / weights[ids].sum().clamp_min(1e-12)
+                    * (share * num_motions)
+                )
+            self.motion_manager.update_sampling_weights(weights)
 
         if self.fabric.global_rank == 0:
             with (self.agent.root_dir / "evaluations.jsonl").open("a") as f:

@@ -67,25 +67,25 @@ class SmplRobotConfig(RobotConfig):
                 ".*_(Hip|Knee|Ankle)_.*": ControlInfo(
                     stiffness=800,
                     damping=80,
-                    effort_limit=500,
+                    effort_limit=2000,
                     velocity_limit=100,
                 ),
                 ".*_Toe_.*": ControlInfo(
                     stiffness=500,
                     damping=50,
-                    effort_limit=500,
+                    effort_limit=800,
                     velocity_limit=100,
                 ),
                 "(Torso|Spine|Chest)_.*": ControlInfo(
                     stiffness=1000,
                     damping=100,
-                    effort_limit=500,
+                    effort_limit=2000,
                     velocity_limit=100,
                 ),
                 "(Neck|Head|.*_Thorax|.*_Shoulder|.*_Elbow)_.*": ControlInfo(
                     stiffness=500,
                     damping=50,
-                    effort_limit=500,
+                    effort_limit=800,
                     velocity_limit=100,
                 ),
                 ".*_(Wrist|Hand)_.*": ControlInfo(

@@ -990,7 +990,7 @@ def compute_minibrain_joint_features(
 
     if effort_limit is not None:
         eff_t = effort_limit.to(device=device, dtype=dtype).reshape(-1, num_joints, 3)
-        effort_norm = (eff_t.mean(dim=-1, keepdim=True) / 500.0).expand(
+        effort_norm = (eff_t.mean(dim=-1, keepdim=True) / 500.0).clamp(max=1.5).expand(
             num_envs, num_joints, 1
         )
     else:

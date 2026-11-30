@@ -262,10 +262,15 @@ def sampler_weights(
         [old.get(identity(p), 1.0) for p in target["motion_files"]]
     )
     groups = map_groups(info, panel)
+    getup_ids = groups.get("getups", [])
+    if getup_ids:
+        weights[getup_ids] = torch.clamp(weights[getup_ids], min=5.0)
     if regular_only:
         weights = weights[: info["original_motion_count"]]
-        return (weights / weights.sum()).tolist()
+        n_reg = max(len(weights), 1)
+        return (weights / weights.sum().clamp_min(1e-12) * n_reg).tolist()
 
+    n_total = max(len(weights), 1)
     for name, share in (
         ("regular", 1 - fraction),
         ("capture_train", fraction),
@@ -274,7 +279,9 @@ def sampler_weights(
         ids = groups[name]
         if ids:
             weights[ids] = (
-                weights[ids] / weights[ids].sum().clamp_min(1e-12) * share
+                weights[ids]
+                / weights[ids].sum().clamp_min(1e-12)
+                * (share * n_total)
             )
     return weights.tolist()
 
