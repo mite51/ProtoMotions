@@ -56,6 +56,25 @@ from protomotions.simulator.base_simulator.record import RecordingMixin
 from protomotions.simulator.base_simulator.user_interface import UserInterface
 
 
+def convert_linear_velocity_reference(
+    linear_velocity: torch.Tensor,
+    angular_velocity: torch.Tensor,
+    source_offset_w: torch.Tensor,
+    target_offset_w: torch.Tensor,
+) -> torch.Tensor:
+    """Shift world linear velocity between explicitly declared points on a body.
+
+    Offsets are world-frame vectors measured from that body's link origin.
+    Declare each body's actual reference: zero for the link origin, or its
+    rotated live COM offset for the centre of mass. Mixed backend conventions
+    must not be treated as a uniform COM reference. Angular velocity is world
+    referenced and is unchanged by the shift.
+    """
+    return linear_velocity + torch.cross(
+        angular_velocity, target_offset_w - source_offset_w, dim=-1
+    )
+
+
 class Simulator(RecordingMixin, ABC):
     """Base class for physics simulators.
 

@@ -39,7 +39,10 @@ from protomotions.simulator.isaaclab.utils.collision_baking import (
     ensure_baked_collision_usd,
 )
 from protomotions.simulator.isaaclab.utils.materials import set_material_friction
-from protomotions.simulator.base_simulator.simulator import Simulator
+from protomotions.simulator.base_simulator.simulator import (
+    Simulator,
+    convert_linear_velocity_reference,
+)
 from protomotions.simulator.base_simulator.utils import get_friction_bucket_count
 from protomotions.simulator.base_simulator.config import (
     MarkerState,
@@ -549,10 +552,11 @@ class IsaacLabSimulator(Simulator):
                 :, self._domain_randomization["center_of_mass"]["body_indices"], :3
             ] += self._domain_randomization["center_of_mass"]["com"].to(coms.device)
 
-            # Set the new COMs.
-            self._robot.root_view.set_coms(
-                wp.from_torch(coms, dtype=wp.float32),
-                wp.from_torch(all_env_ids, dtype=wp.int32),
+            # Use the articulation API so cached COM offsets are invalidated.
+            # Root link/COM velocity conversion depends on these offsets.
+            self._robot.set_coms_index(
+                coms=coms.to(self.device),
+                env_ids=all_env_ids.to(self.device),
             )
 
         self._apply_scene_object_properties_after_spawn(all_env_ids)
@@ -722,22 +726,53 @@ class IsaacLabSimulator(Simulator):
             new_object_states (ObjectState): The new object state.
             env_ids (torch.Tensor): Specific environment IDs to update.
         """
-        init_root_state = torch.cat(
-            [
+        from protomotions.utils.rotations import quat_rotate
+
+        def _write_robot_root_and_joints(
+            robot,
+            root_pos: torch.Tensor,
+            root_rot: torch.Tensor,
+            root_vel: torch.Tensor,
+            root_ang_vel: torch.Tensor,
+            dof_pos: torch.Tensor,
+            dof_vel: torch.Tensor,
+            eids: Optional[torch.Tensor],
+        ) -> None:
+            # The pinned IsaacLab link-velocity writer updates its cache with COM
+            # velocity but sends the unconverted link velocity to PhysX. Convert
+            # explicitly and use the COM writer (also correct on newer IsaacLab).
+            # Write pose first: the velocity writer uses it to refresh link caches.
+            com_b = wp.to_torch(robot.data.body_com_pos_b)[:, 0]
+            if eids is not None:
+                com_b = com_b[eids]
+            com_w = quat_rotate(root_rot, com_b, w_last=True)
+            com_velocity = convert_linear_velocity_reference(
+                root_vel,
+                root_ang_vel,
+                torch.zeros_like(com_w),
+                com_w,
+            )
+            robot.write_root_link_pose_to_sim_index(
+                root_pose=torch.cat((root_pos, root_rot), dim=-1),
+                env_ids=eids,
+            )
+            robot.write_root_com_velocity_to_sim_index(
+                root_velocity=torch.cat((com_velocity, root_ang_vel), dim=-1),
+                env_ids=eids,
+            )
+            robot.set_joint_position_target(dof_pos, joint_ids=None, env_ids=eids)
+            robot.write_joint_state_to_sim(dof_pos, dof_vel, None, eids)
+
+        if self.num_characters == 1:
+            _write_robot_root_and_joints(
+                self._robot,
                 new_states.root_pos,
                 new_states.root_rot,
                 new_states.root_vel,
                 new_states.root_ang_vel,
-            ],
-            dim=-1,
-        )
-        if self.num_characters == 1:
-            self._robot.write_root_state_to_sim(init_root_state, env_ids)
-            self._robot.set_joint_position_target(
-                new_states.dof_pos, joint_ids=None, env_ids=env_ids
-            )
-            self._robot.write_joint_state_to_sim(
-                new_states.dof_pos, new_states.dof_vel, None, env_ids
+                new_states.dof_pos,
+                new_states.dof_vel,
+                env_ids,
             )
         else:
             # env_ids are flattened character rows; route each character's reset
@@ -752,14 +787,14 @@ class IsaacLabSimulator(Simulator):
                 if not mask.any():
                     continue
                 eids = phys_of_row[mask]
-                self._robots[c].write_root_state_to_sim(init_root_state[mask], eids)
-                self._robots[c].set_joint_position_target(
-                    new_states.dof_pos[mask], joint_ids=None, env_ids=eids
-                )
-                self._robots[c].write_joint_state_to_sim(
+                _write_robot_root_and_joints(
+                    self._robots[c],
+                    new_states.root_pos[mask],
+                    new_states.root_rot[mask],
+                    new_states.root_vel[mask],
+                    new_states.root_ang_vel[mask],
                     new_states.dof_pos[mask],
                     new_states.dof_vel[mask],
-                    None,
                     eids,
                 )
         if (
@@ -859,8 +894,11 @@ class IsaacLabSimulator(Simulator):
         isaacsim_bodies_rotations = self._stack_robots(
             [wp.to_torch(r.data.body_quat_w).view(E, self._num_bodies, 4) for r in self._robots]
         )
+        # Positions refer to link origins. IsaacLab's body_lin_vel_w is COM
+        # velocity: using it here adds omega x COM-offset to velocities.
+        # Keep this state origin-based.
         isaacsim_bodies_velocities = self._stack_robots(
-            [wp.to_torch(r.data.body_lin_vel_w).view(E, self._num_bodies, 3) for r in self._robots]
+            [wp.to_torch(r.data.body_link_lin_vel_w).view(E, self._num_bodies, 3) for r in self._robots]
         )
         isaacsim_bodies_ang_velocities = self._stack_robots(
             [wp.to_torch(r.data.body_ang_vel_w).view(E, self._num_bodies, 3) for r in self._robots]
@@ -1058,7 +1096,7 @@ class IsaacLabSimulator(Simulator):
             [r.data.root_quat_w for r in self._robots]
         )
         isaacsim_root_vel = self._stack_robots(
-            [r.data.root_lin_vel_w for r in self._robots]
+            [r.data.root_link_lin_vel_w for r in self._robots]
         )
         isaacsim_root_ang_vel = self._stack_robots(
             [r.data.root_ang_vel_w for r in self._robots]
@@ -1142,12 +1180,46 @@ class IsaacLabSimulator(Simulator):
         angular_velocity: torch.Tensor,
         env_ids: torch.Tensor,
     ) -> None:
-        """Apply velocity impulse to robot root by adding to current velocities."""
-        current_vel = wp.to_torch(self._robot.data.root_vel_w)[env_ids]
-        new_vel = current_vel.clone()
-        new_vel[:, :3] += linear_velocity
-        new_vel[:, 3:6] += angular_velocity
-        self._robot.write_root_velocity_to_sim(new_vel, env_ids=env_ids)
+        """Add world-axis deltas to the root's origin and angular velocities."""
+        from protomotions.utils.rotations import quat_rotate
+
+        def _apply_to_robot(
+            robot,
+            lin_vel: torch.Tensor,
+            ang_vel: torch.Tensor,
+            eids: torch.Tensor,
+        ) -> None:
+            root_rot = wp.to_torch(robot.data.root_quat_w)[eids]
+            com_b = wp.to_torch(robot.data.body_com_pos_b)[eids, 0]
+            com_w = quat_rotate(root_rot, com_b, w_last=True)
+            new_vel = wp.to_torch(robot.data.root_com_vel_w)[eids].clone()
+            new_vel[:, :3] += convert_linear_velocity_reference(
+                lin_vel,
+                ang_vel,
+                torch.zeros_like(com_w),
+                com_w,
+            )
+            new_vel[:, 3:6] += ang_vel
+            robot.write_root_com_velocity_to_sim_index(
+                root_velocity=new_vel, env_ids=eids
+            )
+
+        if self.num_characters == 1:
+            _apply_to_robot(self._robot, linear_velocity, angular_velocity, env_ids)
+        else:
+            N = self.num_characters
+            char_of_row = env_ids % N
+            phys_of_row = env_ids // N
+            for c in range(N):
+                mask = char_of_row == c
+                if not mask.any():
+                    continue
+                _apply_to_robot(
+                    self._robots[c],
+                    linear_velocity[mask],
+                    angular_velocity[mask],
+                    phys_of_row[mask],
+                )
 
     # =====================================================
     # Projectile Implementation

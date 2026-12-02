@@ -915,3 +915,107 @@ def test_simulator_bodies_contact_buf_uses_filtered_force_matrix_to_exclude_self
         forces[:, 3, :], torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     )
 
+
+def test_simulator_uses_link_origin_velocities_and_com_conversion_on_write():
+    from types import SimpleNamespace
+
+    import torch
+    import warp as wp
+
+    try:
+        from protomotions.simulator.isaaclab.simulator import IsaacLabSimulator
+        from protomotions.simulator.base_simulator.simulator_state import (
+            ResetState,
+            StateConversion,
+        )
+    except ImportError as exc:
+        pytest.skip(f"IsaacLab runtime is unavailable: {exc}")
+
+    num_envs = 2
+    num_bodies = 2
+    num_dofs = 3
+
+    link_lin_vel = torch.tensor(
+        [
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]],
+        ]
+    )
+    com_lin_vel = torch.full((num_envs, num_bodies, 3), 999.0)
+    body_ang_vel = torch.zeros(num_envs, num_bodies, 3)
+
+    written_poses = []
+    written_com_vels = []
+
+    robot_data = SimpleNamespace(
+        body_pos_w=wp.from_torch(torch.zeros(num_envs, num_bodies, 3)),
+        body_quat_w=wp.from_torch(
+            torch.tensor([[[0.0, 0.0, 0.0, 1.0]] * num_bodies] * num_envs)
+        ),
+        body_lin_vel_w=wp.from_torch(com_lin_vel),
+        body_link_lin_vel_w=wp.from_torch(link_lin_vel),
+        body_ang_vel_w=wp.from_torch(body_ang_vel),
+        root_pos_w=wp.from_torch(torch.zeros(num_envs, 3)),
+        root_quat_w=wp.from_torch(
+            torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]])
+        ),
+        root_lin_vel_w=wp.from_torch(com_lin_vel[:, 0]),
+        root_link_lin_vel_w=wp.from_torch(link_lin_vel[:, 0]),
+        root_ang_vel_w=wp.from_torch(body_ang_vel[:, 0]),
+        body_com_pos_b=wp.from_torch(
+            torch.tensor(
+                [
+                    [[0.0, 0.0, -0.2], [0.0, 0.0, -0.2]],
+                    [[0.0, 0.0, -0.2], [0.0, 0.0, -0.2]],
+                ]
+            )
+        ),
+        root_com_vel_w=wp.from_torch(torch.zeros(num_envs, 6)),
+    )
+
+    robot = SimpleNamespace(
+        data=robot_data,
+        write_root_link_pose_to_sim_index=lambda root_pose, env_ids=None: written_poses.append(
+            (root_pose.clone(), env_ids)
+        ),
+        write_root_com_velocity_to_sim_index=lambda root_velocity, env_ids=None: written_com_vels.append(
+            (root_velocity.clone(), env_ids)
+        ),
+        set_joint_position_target=lambda *args, **kwargs: None,
+        write_joint_state_to_sim=lambda *args, **kwargs: None,
+    )
+
+    simulator = object.__new__(IsaacLabSimulator)
+    simulator.device = torch.device("cpu")
+    simulator.num_physical_envs = num_envs
+    simulator.num_characters = 1
+    simulator.num_envs = num_envs
+    simulator._num_bodies = num_bodies
+    simulator._robot = robot
+    simulator._robots = [robot]
+    simulator.scene_lib = SimpleNamespace(num_objects_per_scene=0)
+
+    bodies_state = simulator._get_simulator_bodies_state()
+    root_state = simulator._get_simulator_root_state()
+    torch.testing.assert_close(bodies_state.rigid_body_vel, link_lin_vel)
+    torch.testing.assert_close(root_state.root_vel, link_lin_vel[:, 0])
+
+    # Reset with angular velocity about Y (omega = [0, 10, 0]) and root COM offset [0, 0, -0.2]:
+    # v_com = v_link + omega x r_com = [1, 0, 0] + [0, 10, 0] x [0, 0, -0.2] = [1 - 2, 0, 0] = [-1, 0, 0].
+    reset_state = ResetState(
+        root_pos=torch.zeros(num_envs, 3),
+        root_rot=torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+        root_vel=torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+        root_ang_vel=torch.tensor([[0.0, 10.0, 0.0], [0.0, 5.0, 0.0]]),
+        dof_pos=torch.zeros(num_envs, num_dofs),
+        dof_vel=torch.zeros(num_envs, num_dofs),
+        state_conversion=StateConversion.SIMULATOR,
+    )
+    simulator._set_simulator_env_state(reset_state)
+    assert len(written_com_vels) == 1
+    torch.testing.assert_close(
+        written_com_vels[0][0][:, :3],
+        torch.tensor([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+    )
+
+
