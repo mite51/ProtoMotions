@@ -34,3 +34,5 @@ imgui.ini
 # Local licensed body models and simulator environment (not integration sources).
 /data/smpl/*.pkl
 /env_isaaclab/
+/Library/
+/tools/MotionBricks/vendor/motionbricks/assets/onnx/soma/*.onnx

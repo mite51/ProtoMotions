@@ -40,13 +40,13 @@ import sys
 import time
 import traceback
 
+import torch
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import torch
-
-from scripts.curriculum.continue_minibrain import prepare
+from scripts.curriculum.continue_minibrain import prepare  # noqa: E402
 
 RUN = Path(
     os.environ.get(
@@ -59,9 +59,9 @@ JOB = (
     if (RUN / "job.json").exists()
     else {}
 )
-DEADLINE = float(JOB.get("deadline_unix", time.time() + 12 * 3600))
-TRAINING_END = DEADLINE - 3600
-STOP_WORK = DEADLINE - 900
+DEADLINE = float(JOB.get("deadline_unix", time.time() + 8 * 3600))
+TRAINING_END = float(JOB.get("training_end_unix", DEADLINE - 2700))
+STOP_WORK = float(JOB.get("stop_work_unix", DEADLINE - 600))
 
 
 def stage_directory(label: str) -> Path:
@@ -109,16 +109,24 @@ def status(**fields) -> None:
     print(json.dumps(fields), flush=True)
 
 
-def run_process(command: list[str], log_path: Path, end: float) -> int:
+def run_process(
+    command: list[str],
+    log_path: Path,
+    end: float,
+    audit_path: Path | None = None,
+    startup_timeout: float = 180.0,
+) -> int:
     if time.time() >= end:
         raise TimeoutError("No remaining allocation")
     env = dict(
         os.environ,
         PYTHONPATH=str(ROOT),
         MPLCONFIGDIR="/tmp/protomotions-mpl",
+        MUJOCO_GL="egl",
         PYTHONUNBUFFERED="1",
         PROTOMOTIONS_TRAINING_DEADLINE=str(end),
     )
+    started_at = time.time()
     with log_path.open("w") as output:
         process = subprocess.Popen(
             command,
@@ -137,6 +145,17 @@ def run_process(command: list[str], log_path: Path, end: float) -> int:
         sent_stop = False
         while process.poll() is None:
             now = time.time()
+            if (
+                audit_path is not None
+                and not audit_path.exists()
+                and (now - started_at) >= startup_timeout
+            ):
+                output.write(
+                    f"\n[supervisor] Startup timeout ({startup_timeout}s) waiting for {audit_path.name}; killing stuck Kit launch.\n"
+                )
+                output.flush()
+                os.killpg(process.pid, signal.SIGKILL)
+                break
             if now >= end and not sent_stop:
                 os.killpg(process.pid, signal.SIGTERM)
                 sent_stop = True
@@ -149,10 +168,9 @@ def run_process(command: list[str], log_path: Path, end: float) -> int:
     return code
 
 
-def launch(directory: Path, end: float) -> dict:
+def launch(directory: Path, end: float, max_startup_retries: int = 3) -> dict:
     args = json.loads((directory / "config.yaml").read_text())
-    (directory / "runtime_resume_audit.json").unlink(missing_ok=True)
-    launched_at = time.time()
+    audit_path = directory / "runtime_resume_audit.json"
     command = [
         sys.executable,
         "-m",
@@ -174,10 +192,28 @@ def launch(directory: Path, end: float) -> dict:
         "--motion-file",
         args["motion_file"],
     ]
-    code = run_process(command, RUN / f"{directory.name}.log", end)
-    if not (directory / "runtime_resume_audit.json").exists():
+    code = -1
+    for attempt in range(1, max_startup_retries + 1):
+        audit_path.unlink(missing_ok=True)
+        launched_at = time.time()
+        code = run_process(
+            command,
+            RUN / f"{directory.name}.log",
+            end,
+            audit_path=audit_path,
+            startup_timeout=180.0,
+        )
+        if audit_path.exists():
+            break
+        status(
+            startup_retry=attempt,
+            stage_directory=str(directory),
+            last_exit_code=code,
+        )
+        time.sleep(3)
+    if not audit_path.exists():
         raise RuntimeError(
-            f"Runtime continuation audit missing: {directory} (exit {code})"
+            f"Runtime continuation audit missing after {max_startup_retries} attempts: {directory} (exit {code})"
         )
     if (directory / "last.ckpt").stat().st_mtime < launched_at:
         raise RuntimeError(
@@ -195,11 +231,12 @@ def launch(directory: Path, end: float) -> dict:
 
 
 def map_groups(info: dict, panel: bool) -> dict[str, list[int]]:
-    ids = (
-        info["panel_ids"]
-        if panel
-        else list(range(info["original_motion_count"] + 24))
+    total_motions = (
+        info["original_motion_count"]
+        + info.get("capture_motion_count", 24)
+        + info.get("motionbricks_motion_count", 0)
     )
+    ids = info["panel_ids"] if panel else list(range(total_motions))
     mapping = {old: new for new, old in enumerate(ids)}
     return {
         k: [mapping[i] for i in v if i in mapping]
@@ -210,7 +247,8 @@ def map_groups(info: dict, panel: bool) -> dict[str, list[int]]:
 def sampler_weights(
     parent: Path,
     info: dict,
-    fraction: float,
+    cap_fraction: float,
+    mb_fraction: float = 0.0,
     panel: bool = False,
     regular_only: bool = False,
 ) -> list[float]:
@@ -223,29 +261,33 @@ def sampler_weights(
     lineage = []
     while ancestor.parent not in visited:
         visited.add(ancestor.parent)
+        rcfg_path = ancestor.parent / "resolved_configs.pt"
+        if not rcfg_path.exists():
+            break
         acfg = torch.load(
-            ancestor.parent / "resolved_configs.pt",
+            rcfg_path,
             map_location="cpu",
             weights_only=False,
         )
         afile = acfg["motion_lib"].motion_file
-        alib = torch.load(
-            afile, map_location="cpu", weights_only=False, mmap=True
-        )
-        aside = ancestor.parent / f"env_{Path(afile).name}.ckpt"
-        aw = (
-            torch.load(aside, map_location="cpu", weights_only=False)[
-                "motion_manager"
-            ]["motion_weights"]
-            if aside.exists()
-            else alib["motion_weights"]
-        )
-        lineage.append(
-            {
-                identity(p): float(w)
-                for p, w in zip(alib["motion_files"], aw)
-            }
-        )
+        if Path(afile).exists():
+            alib = torch.load(
+                afile, map_location="cpu", weights_only=False, mmap=True
+            )
+            aside = ancestor.parent / f"env_{Path(afile).name}.ckpt"
+            aw = (
+                torch.load(aside, map_location="cpu", weights_only=False)[
+                    "motion_manager"
+                ]["motion_weights"]
+                if aside.exists()
+                else alib["motion_weights"]
+            )
+            lineage.append(
+                {
+                    identity(p): float(w)
+                    for p, w in zip(alib["motion_files"], aw)
+                }
+            )
         meta = ancestor.parent / "continuation.json"
         if not meta.exists():
             break
@@ -271,12 +313,23 @@ def sampler_weights(
         return (weights / weights.sum().clamp_min(1e-12) * n_reg).tolist()
 
     n_total = max(len(weights), 1)
-    for name, share in (
-        ("regular", 1 - fraction),
-        ("capture_train", fraction),
+    has_mb = bool(groups.get("motionbricks_train"))
+    actual_mb = mb_fraction if has_mb else 0.0
+    reg_share = max(0.0, 1.0 - cap_fraction - actual_mb)
+    shares = [
+        ("regular", reg_share),
+        ("capture_train", cap_fraction),
         ("capture_heldout", 0.0),
-    ):
-        ids = groups[name]
+    ]
+    if has_mb:
+        shares.extend(
+            [
+                ("motionbricks_train", actual_mb),
+                ("motionbricks_heldout", 0.0),
+            ]
+        )
+    for name, share in shares:
+        ids = groups.get(name, [])
         if ids:
             weights[ids] = (
                 weights[ids]
@@ -293,19 +346,29 @@ def settings_for(
     panel: bool = False,
     evaluate: bool = False,
 ) -> dict:
-    capture = stage in ("captures", "normal", "baseline", "healthy_eval")
-    fraction = 0.1 if stage == "captures" else 0.05
+    # Keep combined.pt active across captures, normal, stamina, pushes, and retention during training
+    # so generated MotionBricks motions are trained under healthy, strength, and push conditions.
+    use_combined = (not evaluate and stage in ("captures", "normal", "stamina", "pushes", "retention")) or (
+        stage in ("baseline", "healthy_eval")
+    )
+    cap_fraction = 0.10 if stage == "captures" else 0.05
+    has_mb = bool(info["eval_groups"].get("motionbricks_train"))
+    mb_fraction = (0.25 if stage == "captures" else 0.15) if has_mb else 0.0
     groups = map_groups(info, panel)
     motion_file = (
         str(RUN / ("panel.pt" if panel else "combined.pt"))
-        if capture
+        if use_combined
         else info["source_motion_file"]
     )
-    if not capture:
+    if not use_combined:
         groups = {
             "regular": list(range(info["original_motion_count"])),
             "getups": info["eval_groups"]["getups"],
         }
+
+    excluded_ids = list(groups.get("capture_heldout", [])) + list(
+        groups.get("motionbricks_heldout", [])
+    )
 
     settings = {
         "stage": stage,
@@ -323,32 +386,41 @@ def settings_for(
             "agent": {"batch_size": 512 if panel else 16384},
             "env": {
                 "captured_reset_manifest": (
-                    info["capture_manifest"] if capture else None
+                    info["capture_manifest"] if use_combined else None
                 ),
-                "ref_respawn_offset": 0.0 if capture else 0.05,
+                "ref_respawn_offset": 0.0 if use_combined else 0.05,
                 "character_fixed_reference_offsets": False,
                 "motion_manager._target_": (
                     "protomotions.envs.motion_manager.mimic_motion_manager.MimicMotionManager"
                 ),
                 "motion_manager.init_start_prob": 0.2,
-                "motion_manager.exclude_motion_ids": groups.get(
-                    "capture_heldout"
+                "motion_manager.exclude_motion_ids": (
+                    excluded_ids if excluded_ids else None
                 ),
                 "randomize_body_stamina": False,
                 "body_stamina_probability": 0.5,
             },
         },
         "motion_weights": sampler_weights(
-            parent, info, fraction, panel, regular_only=not capture
+            parent,
+            info,
+            cap_fraction,
+            mb_fraction,
+            panel,
+            regular_only=not use_combined,
         ),
     }
 
-    if capture:
-        settings["sampling_shares"] = {
-            "regular": 1 - fraction,
-            "capture_train": fraction,
+    if use_combined:
+        shares = {
+            "regular": max(0.0, 1.0 - cap_fraction - mb_fraction),
+            "capture_train": cap_fraction,
             "capture_heldout": 0.0,
         }
+        if has_mb:
+            shares["motionbricks_train"] = mb_fraction
+            shares["motionbricks_heldout"] = 0.0
+        settings["sampling_shares"] = shares
 
     if stage in ("stamina", "pushes", "opponent") and not JOB.get(
         "preserve_inputs", False
@@ -641,11 +713,18 @@ def main() -> None:
         accepted_checkpoint=str(parent),
     )
 
-    baseline = evaluate(parent, info, "baseline")
-    write_json(RUN / "baseline.json", baseline)
+    if (RUN / "baseline.json").exists():
+        baseline = json.loads((RUN / "baseline.json").read_text())
+    else:
+        baseline = evaluate(parent, info, "baseline")
+        write_json(RUN / "baseline.json", baseline)
 
     if JOB.get("startup_smoke", False):
         directory = stage_directory("smoke")
+        if directory.exists():
+            import shutil
+
+            shutil.rmtree(directory)
         settings = settings_for(parent, info, "captures", panel=True)
         initial = torch.load(
             parent, map_location="cpu", weights_only=False

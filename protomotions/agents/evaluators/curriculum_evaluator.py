@@ -72,10 +72,11 @@ class CurriculumEvaluator(MimicEvaluator):
 
     def _disable_perturbations(self) -> None:
         super()._disable_perturbations()
-        self._saved_stamina_randomization = (
-            self.env.config.randomize_body_stamina
+        self._saved_stamina_randomization = getattr(
+            self.env.config, "randomize_body_stamina", False
         )
-        self._saved_stamina = self.env._body_stamina.clone()
+        stamina = getattr(self.env, "_body_stamina", None)
+        self._saved_stamina = stamina.clone() if stamina is not None else None
         settings = json.loads(
             (self.agent.root_dir / "curriculum.json").read_text()
         )
@@ -93,7 +94,8 @@ class CurriculumEvaluator(MimicEvaluator):
         self.env.config.randomize_body_stamina = (
             self._saved_stamina_randomization
         )
-        self.env.set_body_stamina(self._saved_stamina)
+        if self._saved_stamina is not None:
+            self.env.set_body_stamina(self._saved_stamina)
 
     def process_eval_results(self):
         result = super().process_eval_results()

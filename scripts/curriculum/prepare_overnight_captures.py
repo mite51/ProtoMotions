@@ -1,10 +1,12 @@
-"""Validate and freeze captures; append to the exact original packed motion tensors.
+"""Validate and freeze captures + generated MotionBricks clips; append to packed motion tensors.
 
 Converts the 24 Unity `MotionBricksMovement` captures from
 `/home/jwylie/Dev/ProtomotionsAnimData/UnityCapture/MotionBricksMovement/*.training.json`,
-appends them to `/home/jwylie/Dev/ProtomotionsAnimData/amass_smpl_with_melee_combat.pt`
-(`9,727` original motions + `24` captures = `9,751` motions in `combined.pt`),
-creates the deterministic evaluation subsets (`panel.pt` with `108` motions and
+loads the 560 generated MotionBricks motions from
+`/home/jwylie/Dev/ProtomotionsAnimData/MotionBricksGenerated/dataset.yaml`,
+appends both to `/home/jwylie/Dev/ProtomotionsAnimData/amass_smpl_with_melee_combat.pt`
+(`9,727` original + `24` captures + `560` generated MotionBricks = `10,311` motions in `combined.pt`),
+creates the deterministic evaluation subsets (`panel.pt` with `128` motions and
 `regular_panel.pt` with `84` motions), and writes `dataset.json`.
 """
 
@@ -15,16 +17,16 @@ import os
 from pathlib import Path
 import sys
 
+import torch
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import torch
-import yaml
-
-from data.scripts.convert_mimic_capture import convert
-from protomotions.components.motion_lib import _motion_field_mapping
-from scripts.curriculum.continue_minibrain import sha256
+from data.scripts.convert_mimic_capture import convert  # noqa: E402
+from protomotions.components.motion_lib import _motion_field_mapping  # noqa: E402
+from scripts.curriculum.continue_minibrain import sha256  # noqa: E402
 
 OUT = Path(
     os.environ.get(
@@ -33,6 +35,7 @@ OUT = Path(
     )
 ).resolve()
 DATA = Path("/home/jwylie/Dev/ProtomotionsAnimData")
+MB_GEN_DIR = DATA / "MotionBricksGenerated"
 
 
 def select(library: dict, ids: list[int]) -> dict:
@@ -101,11 +104,23 @@ def main() -> None:
     library["motion_files"] = tuple(paths)
     count = len(paths)
 
-    motion_paths = sorted((OUT / "captures").glob("*.motion"))
-    motions = [
+    capture_motion_paths = sorted((OUT / "captures").glob("*.motion"))
+    capture_motions = [
         torch.load(p, map_location="cpu", weights_only=False)
-        for p in motion_paths
+        for p in capture_motion_paths
     ]
+
+    mb_entries = yaml.safe_load((MB_GEN_DIR / "dataset.yaml").read_text())["motions"]
+    mb_motion_paths = [(MB_GEN_DIR / e["file"]).resolve() for e in mb_entries]
+    assert all(p.is_file() for p in mb_motion_paths)
+    mb_motions = [
+        torch.load(p, map_location="cpu", weights_only=False)
+        for p in mb_motion_paths
+    ]
+
+    extra_paths = list(capture_motion_paths) + list(mb_motion_paths)
+    extra_motions = capture_motions + mb_motions
+
     mapping = dict(
         _motion_field_mapping,
         lrs="local_rigid_body_rot",
@@ -114,16 +129,16 @@ def main() -> None:
     for key, attr in mapping.items():
         library[key] = torch.cat(
             [library[key]]
-            + [m[attr].to(library[key].dtype) for m in motions]
+            + [m[attr].to(library[key].dtype) for m in extra_motions]
         )
 
-    lengths = [m["rigid_body_pos"].shape[0] for m in motions]
-    rates = [float(m["fps"]) for m in motions]
+    lengths = [m["rigid_body_pos"].shape[0] for m in extra_motions]
+    rates = [float(m["fps"]) for m in extra_motions]
     for key, extra in {
         "motion_num_frames": lengths,
         "motion_lengths": [(n - 1) / f for n, f in zip(lengths, rates)],
         "motion_dt": [1 / f for f in rates],
-        "motion_weights": [1.0] * len(motions),
+        "motion_weights": [1.0] * len(extra_motions),
     }.items():
         library[key] = torch.cat(
             [library[key], torch.tensor(extra, dtype=library[key].dtype)]
@@ -133,7 +148,7 @@ def main() -> None:
     library["length_starts"] = torch.cat(
         [counts.new_zeros(1), counts.cumsum(0)[:-1]]
     )
-    library["motion_files"] += tuple(str(p) for p in motion_paths)
+    library["motion_files"] += tuple(str(p) for p in extra_paths)
 
     held_names = {
         "ForwardLeft_1p0m",
@@ -143,15 +158,15 @@ def main() -> None:
         "Left_0p6m",
         "Right_1p0m",
     }
-    held = [
+    capture_held = [
         count + i
-        for i, p in enumerate(motion_paths)
+        for i, p in enumerate(capture_motion_paths)
         if p.stem.removeprefix("MotionBricks_") in held_names
     ]
-    train = [
+    capture_train = [
         i
-        for i in range(count, count + len(motions))
-        if i not in held
+        for i in range(count, count + len(capture_motions))
+        if i not in capture_held
     ]
 
     captures = [
@@ -159,13 +174,23 @@ def main() -> None:
         for p in sorted((OUT / "captures").glob("*.training.json"))
     ]
     train_sources = {
-        captures[i - count]["source_capture"] for i in train
+        captures[i - count]["source_capture"] for i in capture_train
     }
     held_sources = {
-        captures[i - count]["source_capture"] for i in held
+        captures[i - count]["source_capture"] for i in capture_held
     }
     assert not (train_sources & held_sources)
-    assert len(held) == 6 and len(train) == 18
+    assert len(capture_held) == 6 and len(capture_train) == 18
+
+    mb_start = count + len(capture_motions)
+    mb_total = len(mb_motions)
+    # Stratified 10% heldout across steps, locomotion, transitions
+    mb_held = [mb_start + i for i in range(0, mb_total, 10)]
+    mb_held_set = set(mb_held)
+    mb_train = [
+        mb_start + i for i in range(mb_total) if (mb_start + i) not in mb_held_set
+    ]
+    assert len(mb_held) == 56 and len(mb_train) == 504
 
     regular_panel = sorted(
         set(
@@ -174,9 +199,20 @@ def main() -> None:
             + [count - 2, count - 1]
         )
     )
-    panel_ids = regular_panel + list(
-        range(count, len(library["motion_files"]))
+    # Pick 11 motionbricks_train and 11 motionbricks_heldout evenly across the suites
+    # so panel.pt has 82 + 24 + 11 + 11 = 128 motions (exact 1:1 with 128 eval envs)
+    mb_train_panel = [
+        mb_train[int(round(k * (len(mb_train) - 1) / 10))] for k in range(11)
+    ]
+    mb_held_panel = [
+        mb_held[int(round(k * (len(mb_held) - 1) / 10))] for k in range(11)
+    ]
+    panel_ids = (
+        regular_panel
+        + list(range(count, count + len(capture_motions)))
+        + sorted(mb_train_panel + mb_held_panel)
     )
+    assert len(panel_ids) == 128, f"Expected 128 panel motions, got {len(panel_ids)}"
 
     torch.save(select(library, panel_ids), OUT / "panel.pt")
     torch.save(select(library, regular_panel), OUT / "regular_panel.pt")
@@ -184,17 +220,22 @@ def main() -> None:
 
     info = {
         "original_motion_count": count,
+        "capture_motion_count": len(capture_motions),
+        "motionbricks_motion_count": mb_total,
         "regular_panel": regular_panel,
         "eval_groups": {
             "regular": list(range(count)),
-            "capture_train": train,
-            "capture_heldout": held,
+            "capture_train": capture_train,
+            "capture_heldout": capture_held,
+            "motionbricks_train": mb_train,
+            "motionbricks_heldout": mb_held,
             "getups": [count - 2, count - 1],
         },
         "panel_ids": panel_ids,
         "capture_manifest": str(OUT / "captures/captured_resets.json"),
         "source_motion_file": str(source),
         "source_sha256": sha256(source),
+        "motionbricks_manifest": str(MB_GEN_DIR / "manifest.json"),
         "capture_hashes": {p.name: sha256(p) for p in examples},
     }
     (OUT / "dataset.json").write_text(json.dumps(info, indent=2))
@@ -204,7 +245,9 @@ def main() -> None:
                 "motions": len(library["motion_files"]),
                 "panel": len(panel_ids),
                 "regular_panel": len(regular_panel),
-                "heldout": len(held),
+                "capture_heldout": len(capture_held),
+                "motionbricks_train": len(mb_train),
+                "motionbricks_heldout": len(mb_held),
             }
         )
     )

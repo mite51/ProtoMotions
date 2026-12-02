@@ -38,10 +38,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.curriculum.continue_minibrain import sha256
+from scripts.curriculum.continue_minibrain import sha256  # noqa: E402
 
 DEFAULT_SOURCE = (
-    ROOT / "results/smpl_hierarchical_v5_2000nm_all_melee/last.ckpt"
+    ROOT / "results/overnight_20261129_v5_2000nm_retention/last.ckpt"
 )
 EXTENDED_ONNX_INPUT_NAMES = [
     "body_stamina",
@@ -186,6 +186,10 @@ def main() -> None:
 
     start_unix = int(time.time())
     deadline_unix = int(start_unix + args.hours * 3600)
+    eval_reserve_sec = 2700 if args.hours <= 9.0 else 3600
+    stop_reserve_sec = 600 if args.hours <= 9.0 else 900
+    training_end_unix = deadline_unix - eval_reserve_sec
+    stop_work_unix = deadline_unix - stop_reserve_sec
 
     env = dict(
         os.environ,
@@ -214,9 +218,9 @@ def main() -> None:
             )
 
     if (run_dir / "attacks.pt").exists() and (run_dir / "attacks.json").exists():
-        print(f"[2/4] Reusing already-prepared paired attack library (attacks.pt)...")
+        print("[2/4] Reusing already-prepared paired attack library (attacks.pt)...")
     else:
-        print(f"[2/4] Preparing opposite-facing paired attack library (attacks.pt)...")
+        print("[2/4] Preparing opposite-facing paired attack library (attacks.pt)...")
         subprocess.run(
             [sys.executable, "-m", "scripts.curriculum.prepare_paired_attacks"],
             cwd=ROOT,
@@ -245,10 +249,29 @@ def main() -> None:
                 check=True,
             )
 
+    if args.hours <= 9.0:
+        stage_durations = {
+            "captures": round(2.25 * (args.hours / 8.0), 2),
+            "normal": round(1.25 * (args.hours / 8.0), 2),
+            "stamina": round(1.25 * (args.hours / 8.0), 2),
+            "pushes": round(1.25 * (args.hours / 8.0), 2),
+            "opponent": round(0.75 * (args.hours / 8.0), 2),
+        }
+    else:
+        stage_durations = {
+            "captures": 2.5,
+            "normal": 1.5,
+            "stamina": 2.0,
+            "pushes": 1.5,
+            "opponent": 1.5,
+        }
+
     job = {
         "source": str(source),
         "source_sha256": sha256(source),
         "start_unix": start_unix,
+        "training_end_unix": training_end_unix,
+        "stop_work_unix": stop_work_unix,
         "deadline_unix": deadline_unix,
         "preserve_inputs": bool(args.preserve_inputs),
         "minibrain_feature_dim": 46,
@@ -266,33 +289,11 @@ def main() -> None:
             "joint_load_obs",
             "minibrain_base_cmd",
         ],
-        "onnx_input_names": [
-            "body_stamina",
-            "current_dof_pos",
-            "current_dof_vel",
-            "current_rigid_body_ang_vel",
-            "current_rigid_body_pos",
-            "current_rigid_body_rot",
-            "current_rigid_body_vel",
-            "ground_heights",
-            "historical_actions",
-            "mimic_future_ang_vel",
-            "mimic_future_dof_pos",
-            "mimic_future_dof_vel",
-            "mimic_future_pos",
-            "mimic_future_rot",
-            "mimic_future_vel",
-        ],
+        "onnx_input_names": EXTENDED_ONNX_INPUT_NAMES,
         "expected_onnx_input_names": (
             None if args.preserve_inputs else EXTENDED_ONNX_INPUT_NAMES
         ),
-        "stage_durations_hours": {
-            "captures": 2.5,
-            "normal": 1.5,
-            "stamina": 2.0,
-            "pushes": 1.5,
-            "opponent": 1.5,
-        },
+        "stage_durations_hours": stage_durations,
         "startup_smoke": True,
     }
     (run_dir / "job.json").write_text(json.dumps(job, indent=2) + "\n")
