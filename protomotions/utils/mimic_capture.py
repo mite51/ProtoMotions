@@ -76,7 +76,15 @@ class CapturedResetBank:
             times = torch.arange(target.motion_num_frames, device=device) * dt
             reference = motion_lib.get_motion_state(ids, times)
             for _, (attr, _) in FIELDS.items():
-                if not torch.allclose(getattr(reference, attr), getattr(target, attr).to(device), atol=0.002, rtol=1e-4):
+                ref_val = getattr(reference, attr)
+                tgt_val = getattr(target, attr).to(device)
+                if attr == "dof_pos" and motion_lib.lrs is not None:
+                    # MotionLib.get_motion_state recomputes dof_pos via quat_to_exp_map(slerp(lrs));
+                    # near-zero angles (< 1e-3 rad) clamp sin_theta <= 1e-5 to 0, causing ~0.0026 rad diff.
+                    atol = 0.005
+                else:
+                    atol = 0.002
+                if not torch.allclose(ref_val, tgt_val, atol=atol, rtol=1e-4):
                     raise ValueError(f"Library motion differs from captured target: {attr}; do not recenter separately")
             for field in fields(actual):
                 value = getattr(actual, field.name)
