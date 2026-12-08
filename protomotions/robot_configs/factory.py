@@ -48,6 +48,14 @@ def robot_config(robot_name: str, **updates) -> RobotConfig:
         from protomotions.robot_configs.soma23 import Soma23RobotConfig
 
         config = Soma23RobotConfig()
+    elif ":" in robot_name:
+        from importlib import import_module
+
+        module_name, factory_name = robot_name.split(":", 1)
+        factory = getattr(import_module(module_name), factory_name)
+        config = factory()
+        if not isinstance(config, RobotConfig):
+            raise TypeError(f"{robot_name} must return a RobotConfig")
     else:
         raise ValueError(f"Invalid robot name: {robot_name}")
 
